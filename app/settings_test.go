@@ -197,8 +197,7 @@ func TestWriteJSONReplacesAtomically(t *testing.T) {
 	}
 }
 
-// Portable mode turns on with a Data folder next to the exe, or with the Dati folder of earlier
-// versions, which also keeps its Download folder as the default when it exists.
+// Portable mode turns on with a Data folder next to the exe.
 func TestPortableLayout(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -208,17 +207,9 @@ func TestPortableLayout(t *testing.T) {
 		wantDownloads string
 	}{
 		{"not portable", nil, nil, false, "", ""},
-		{"Download alone", []string{"Download"}, nil, false, "", ""},
+		{"Downloads alone", []string{"Downloads"}, nil, false, "", ""},
 		{"Data is a file", nil, []string{"Data"}, false, "", ""},
 		{"Data", []string{"Data"}, nil, true, "Data", "Downloads"},
-		{"Data ignores an old Download", []string{"Data", "Download"}, nil, true, "Data", "Downloads"},
-		{"Data wins over Dati", []string{"Data", "Dati", "Download"}, nil, true, "Data", "Downloads"},
-		{"legacy Dati keeps Download", []string{"Dati", "Download"}, nil, true, "Dati", "Download"},
-		{"legacy Dati without Download", []string{"Dati"}, nil, true, "Dati", "Downloads"},
-		{"legacy Dati with Download as a file", []string{"Dati"}, []string{"Download"}, true, "Dati", "Downloads"},
-		{"Dati when Data is a file", []string{"Dati"}, []string{"Data"}, true, "Dati", "Downloads"},
-		{"Dati with settings wins over an empty Data", []string{"Data", "Dati"}, []string{"Dati/settings.json"}, true, "Dati", "Downloads"},
-		{"Data with settings wins over Dati with settings", []string{"Data", "Dati"}, []string{"Data/settings.json", "Dati/settings.json"}, true, "Data", "Downloads"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -240,5 +231,146 @@ func TestPortableLayout(t *testing.T) {
 				t.Errorf("portableLayout = %q, %q, %v; want %q, %q, %v", data, downloads, ok, wantData, wantDownloads, tt.wantOK)
 			}
 		})
+	}
+}
+
+// The folder of SirThor becomes this app's one: losing it would lose the VPN requirement.
+func TestAdoptLegacyData(t *testing.T) {
+	const downloads = `C:\old downloads\SirThor`
+	tests := []struct {
+		name         string
+		old, current map[string]string // files by name; nil means no folder
+		wantMoved    bool
+		wantDir      string // downloadDir in the settings in use, "" if none saved
+		wantStub     bool   // SirThor's folder keeps a copy of the settings
+	}{
+		{"new user", nil, nil, false, "", false},
+		{"torrents and settings", map[string]string{"torrents.json": "[]", "settings.json": `{"requireVpn":true,"downloadDir":"D:\\x"}`}, nil, true, `D:\x`, true},
+		{"torrents, default settings", map[string]string{"torrents.json": "[]"}, nil, true, downloads, true},
+		{"empty old folder", map[string]string{}, nil, true, "", false},
+		{"unreadable settings set aside", map[string]string{"torrents.json": "[]", "settings.json.corrupt-20260101-000000": "{"}, nil, true, "", false},
+		{"empty new folder", map[string]string{"torrents.json": "[]"}, map[string]string{}, true, downloads, true},
+		{"already in use", map[string]string{"settings.json": `{"downloadDir":"D:\\x"}`}, map[string]string{"settings.json": `{"downloadDir":"E:\\y"}`}, false, `E:\y`, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			base := t.TempDir()
+			old, dir := filepath.Join(base, "SirThor"), filepath.Join(base, "Locksalot")
+			for folder, files := range map[string]map[string]string{old: tt.old, dir: tt.current} {
+				if files == nil {
+					continue
+				}
+				if err := os.MkdirAll(folder, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				for name, content := range files {
+					writeFile(t, filepath.Join(folder, name), content)
+				}
+			}
+			moved, err := adoptLegacyData(old, dir, downloads)
+			if err != nil || moved != tt.wantMoved {
+				t.Fatalf("moved %v, %v; want %v", moved, err, tt.wantMoved)
+			}
+			saved := func(folder string) string {
+				b, err := os.ReadFile(filepath.Join(folder, "settings.json"))
+				if err != nil {
+					return ""
+				}
+				var s Settings
+				if err := json.Unmarshal(b, &s); err != nil {
+					t.Fatal(err)
+				}
+				return s.DownloadDir
+			}
+			if got := saved(dir); got != tt.wantDir {
+				t.Errorf("download folder %q, want %q", got, tt.wantDir)
+			}
+			if _, err := os.Stat(filepath.Join(old, "settings.json")); (err == nil) != tt.wantStub {
+				t.Errorf("settings left for SirThor: %v, want %v", err == nil, tt.wantStub)
+			}
+			if tt.wantMoved && tt.wantStub {
+				// Deleting the new folder means starting over, not going back to the old settings.
+				kept := dir + " kept"
+				if err := os.Rename(dir, kept); err != nil {
+					t.Fatal(err)
+				}
+				if moved, err := adoptLegacyData(old, dir, downloads); moved || err != nil {
+					t.Errorf("old settings back after starting over: %v, %v", moved, err)
+				}
+				if err := os.Rename(kept, dir); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.wantMoved {
+				if _, err := os.Stat(filepath.Join(old, "torrents.json")); err == nil {
+					t.Error("history left in the old folder")
+				}
+				for name := range tt.old {
+					if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+						t.Errorf("%s not moved", name)
+					}
+				}
+			}
+		})
+	}
+}
+
+// A folder that cannot be moved stays in use: starting with new settings would drop the kill switch.
+func TestAppDataDirFallsBackToLockedLegacyFolder(t *testing.T) {
+	if _, _, ok := portableRoot(); ok {
+		t.Skip("portable layout next to the test binary")
+	}
+	base := t.TempDir()
+	t.Setenv("LOCALAPPDATA", base)
+	old := filepath.Join(base, legacyName)
+	writeFile(t, filepath.Join(old, "torrents.json"), "[]")
+	f, err := os.Open(filepath.Join(old, "torrents.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, moved, err := appDataDir()
+	f.Close()
+	if err != nil || moved || dir != old {
+		t.Fatalf("locked: %q, %v, %v; want %q", dir, moved, err, old)
+	}
+	if got := runningDataDir(); got != old {
+		t.Errorf("a second instance looks in %q, want %q", got, old)
+	}
+
+	want := filepath.Join(base, appName)
+	if dir, moved, err = appDataDir(); err != nil || !moved || dir != want {
+		t.Fatalf("unlocked: %q, %v, %v; want %q", dir, moved, err, want)
+	}
+	if got := runningDataDir(); got != want {
+		t.Errorf("a second instance looks in %q, want %q", got, want)
+	}
+	if dir, moved, err = appDataDir(); err != nil || moved || dir != want {
+		t.Errorf("next start: %q, %v, %v; want %q", dir, moved, err, want)
+	}
+}
+
+func TestSaveRecordsSkipsUnchanged(t *testing.T) {
+	st := &store{dir: t.TempDir()}
+	recs := []record{{Magnet: "magnet:?xt=urn:btih:a"}}
+	if err := st.saveRecords(recs); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(st.recordsPath()); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.saveRecords(recs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(st.recordsPath()); err == nil {
+		t.Error("unchanged records written again")
+	}
+	if err := st.clearHistory(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.saveRecords(recs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(st.recordsPath()); err != nil {
+		t.Error("not written after the history was cleared")
 	}
 }

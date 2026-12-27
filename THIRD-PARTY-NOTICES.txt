@@ -1,6 +1,7 @@
-SirThor - licenses of the third-party components included in the executable
+Locksalot - licenses of the third-party components included in the executable
 
-SirThor (github.com/Kei333x/sirthor) is released under the MIT license: see the LICENSE file.
+Locksalot (github.com/Kei333x/locksalot) is released under the MIT license: see the LICENSE file.
+Its name and its character are not covered by that license: see the BRAND.md file.
 The executable includes, unmodified, the modules listed below, each under its own license.
 The source code of every module, including those under MPL-2.0, is available at the address
 shown next to it, in the exact version used for the build, and through
@@ -21,7 +22,7 @@ MIT          github.com/anacrolix/missinggo/v2 v2.13.0  https://pkg.go.dev/githu
 MPL-2.0      github.com/anacrolix/multiless v0.5.0  https://pkg.go.dev/github.com/anacrolix/multiless@v0.5.0
 MIT          github.com/anacrolix/stm v0.5.0  https://pkg.go.dev/github.com/anacrolix/stm@v0.5.0
 MPL-2.0      github.com/anacrolix/sync v0.5.5-0.20251119100342-d78dd1f686f1  https://pkg.go.dev/github.com/anacrolix/sync@v0.5.5-0.20251119100342-d78dd1f686f1
-MPL-2.0      github.com/anacrolix/torrent v1.66.0  https://pkg.go.dev/github.com/anacrolix/torrent@v1.66.0
+MIT/MPL-2.0  github.com/anacrolix/torrent v1.66.2  https://pkg.go.dev/github.com/anacrolix/torrent@v1.66.2
 MPL-2.0      github.com/anacrolix/upnp v0.1.4  https://pkg.go.dev/github.com/anacrolix/upnp@v0.1.4
 BSD          github.com/bahlo/generic-list-go v0.2.0  https://pkg.go.dev/github.com/bahlo/generic-list-go@v0.2.0
 MIT          github.com/benbjohnson/immutable v0.4.1-0.20221220213129-8932b999621d  https://pkg.go.dev/github.com/benbjohnson/immutable@v0.4.1-0.20221220213129-8932b999621d
@@ -37,7 +38,7 @@ Apache-2.0   github.com/go-logr/stdr v1.2.2  https://pkg.go.dev/github.com/go-lo
 Apache-2.0   github.com/google/btree v1.1.2  https://pkg.go.dev/github.com/google/btree@v1.1.2
 BSD          github.com/google/uuid v1.6.0  https://pkg.go.dev/github.com/google/uuid@v1.6.0
 MIT          github.com/huandu/xstrings v1.3.2  https://pkg.go.dev/github.com/huandu/xstrings@v1.3.2
-MIT          github.com/jchv/go-webview2 v0.0.0-20260205173254-56598839c808  https://pkg.go.dev/github.com/jchv/go-webview2@v0.0.0-20260205173254-56598839c808
+BSD/MIT      github.com/jchv/go-webview2 v0.0.0-20260205173254-56598839c808  https://pkg.go.dev/github.com/jchv/go-webview2@v0.0.0-20260205173254-56598839c808
 ISC          github.com/jchv/go-winloader v0.0.0-20250406163304-c1995be93bd1  https://pkg.go.dev/github.com/jchv/go-winloader@v0.0.0-20250406163304-c1995be93bd1
 MIT          github.com/klauspost/cpuid/v2 v2.2.3  https://pkg.go.dev/github.com/klauspost/cpuid/v2@v2.2.3
 MIT          github.com/mr-tron/base58 v1.2.0  https://pkg.go.dev/github.com/mr-tron/base58@v1.2.0
@@ -2821,7 +2822,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
   defined by the Mozilla Public License, v. 2.0.
 
 ==============================================================================
-github.com/anacrolix/torrent v1.66.0 - LICENSE
+github.com/anacrolix/torrent v1.66.2 - LICENSE
 ==============================================================================
 
 Mozilla Public License Version 2.0
@@ -3197,6 +3198,32 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 
   This Source Code Form is "Incompatible With Secondary Licenses", as
   defined by the Mozilla Public License, v. 2.0.
+
+==============================================================================
+github.com/anacrolix/torrent v1.66.2 - webtorrent/LICENSE
+==============================================================================
+
+MIT License
+
+Copyright (c) 2019 Michiel De Backker
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ==============================================================================
 github.com/anacrolix/upnp v0.1.4 - LICENCE
@@ -4517,6 +4544,38 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+==============================================================================
+github.com/jchv/go-webview2 v0.0.0-20260205173254-56598839c808 - webviewloader/sdk/LICENSE.txt
+==============================================================================
+
+Copyright (C) Microsoft Corporation. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * The name of Microsoft Corporation, or the names of its contributors 
+may not be used to endorse or promote products derived from this
+software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
 github.com/jchv/go-winloader v0.0.0-20250406163304-c1995be93bd1 - LICENSE.md

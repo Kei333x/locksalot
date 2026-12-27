@@ -1,0 +1,5 @@
+# The same bytes on every checkout, so that anyone can reproduce the released exe.
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.syso binary

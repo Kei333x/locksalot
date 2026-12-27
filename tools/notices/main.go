@@ -1,4 +1,4 @@
-// Command notices writes THIRD-PARTY-NOTICES.txt: every module linked into SirThor.exe with its
+// Command notices writes THIRD-PARTY-NOTICES.txt: every module linked into Locksalot.exe with its
 // version, license, source address and the full text of its license and notice files.
 //
 // Run it from the repository root after any change to app/go.mod:
@@ -19,9 +19,10 @@ import (
 	"strings"
 )
 
-const header = `SirThor - licenses of the third-party components included in the executable
+const header = `Locksalot - licenses of the third-party components included in the executable
 
-SirThor (github.com/Kei333x/sirthor) is released under the MIT license: see the LICENSE file.
+Locksalot (github.com/Kei333x/locksalot) is released under the MIT license: see the LICENSE file.
+Its name and its character are not covered by that license: see the BRAND.md file.
 The executable includes, unmodified, the modules listed below, each under its own license.
 The source code of every module, including those under MPL-2.0, is available at the address
 shown next to it, in the exact version used for the build, and through
@@ -51,7 +52,7 @@ var kinds = []struct{ phrase, name string }{
 type module struct {
 	path, version, dir string
 	licenses           []string
-	files              []string
+	dirs               map[string]bool // folders of the module that end up in the executable
 }
 
 func main() {
@@ -86,7 +87,7 @@ func run(root string) error {
 // linkedModules lists the modules that end up in the Windows build of the app, the app itself
 // excluded.
 func linkedModules(appDir string) ([]*module, error) {
-	cmd := exec.Command("go", "list", "-deps", "-f", "{{with .Module}}{{.Path}}|{{.Version}}|{{.Dir}}{{end}}", ".")
+	cmd := exec.Command("go", "list", "-deps", "-f", "{{with .Module}}{{.Path}}|{{.Version}}|{{.Dir}}{{end}}|{{.Dir}}|{{range .EmbedFiles}}{{.}};{{end}}", ".")
 	cmd.Dir = appDir
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=windows", "GOARCH=amd64")
 	cmd.Stderr = os.Stderr
@@ -97,10 +98,20 @@ func linkedModules(appDir string) ([]*module, error) {
 	seen := map[string]*module{}
 	for _, line := range strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n") {
 		f := strings.Split(line, "|")
-		if len(f) != 3 || f[1] == "" {
+		if len(f) != 5 || f[1] == "" {
 			continue // blank line, or the main module (no version)
 		}
-		seen[f[0]] = &module{path: f[0], version: f[1], dir: f[2]}
+		m := seen[f[0]]
+		if m == nil {
+			m = &module{path: f[0], version: f[1], dir: f[2], dirs: map[string]bool{}}
+			seen[f[0]] = m
+		}
+		m.addDirs(f[3])
+		for _, embedded := range strings.Split(f[4], ";") {
+			if embedded != "" {
+				m.addDirs(filepath.Dir(filepath.Join(f[3], filepath.FromSlash(embedded))))
+			}
+		}
 	}
 	mods := make([]*module, 0, len(seen))
 	for _, m := range seen {
@@ -110,12 +121,39 @@ func linkedModules(appDir string) ([]*module, error) {
 	return mods, nil
 }
 
+// addDirs records dir and the folders above it, up to the module: a component copied into a module,
+// such as Microsoft's WebView2Loader, keeps its own license next to it.
+func (m *module) addDirs(dir string) {
+	for len(dir) > len(m.dir) && strings.HasPrefix(dir, m.dir) {
+		m.dirs[dir] = true
+		dir = filepath.Dir(dir)
+	}
+}
+
 // load finds the module's license and notice files, classifies the licenses and appends every
 // text to w.
 func (m *module) load(w *bytes.Buffer) error {
 	names, err := licenseFiles(m.dir)
 	if err != nil {
 		return err
+	}
+	dirs := make([]string, 0, len(m.dirs))
+	for dir := range m.dirs {
+		dirs = append(dirs, dir)
+	}
+	sort.Strings(dirs)
+	for _, dir := range dirs {
+		nested, err := licenseFiles(dir)
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(m.dir, dir)
+		if err != nil {
+			return err
+		}
+		for _, name := range nested {
+			names = append(names, filepath.Join(rel, name))
+		}
 	}
 	kindSet := map[string]bool{}
 	for _, name := range names {

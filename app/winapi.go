@@ -66,6 +66,10 @@ func writeMarkOfTheWeb(p string) error {
 	if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() {
 		return errors.New("not a regular file")
 	}
+	// Already marked: writing it again would only change the file's date.
+	if b, err := os.ReadFile(p + ":Zone.Identifier"); err == nil && len(b) > 0 {
+		return nil
+	}
 	// Completed files are made read-only by the storage, and Windows refuses new streams on
 	// read-only files: lift the attribute for the write only.
 	ptr, err := windows.UTF16PtrFromString(p)
@@ -240,36 +244,85 @@ func registerMagnetHandler() error {
 }
 
 func unregisterMagnetHandler() error {
-	for _, sub := range []string{`\shell\open\command`, `\shell\open`, `\shell`, ``} {
-		if err := registry.DeleteKey(registry.CURRENT_USER, magnetKey+sub); err != nil && !errors.Is(err, registry.ErrNotExist) {
-			return err
+	if !magnetHandlerRegistered() {
+		return nil // another program took the links over: its keys are not ours to delete
+	}
+	if err := registry.DeleteKey(registry.CURRENT_USER, magnetKey+`\shell\open\command`); err != nil {
+		return err
+	}
+	// A key with something else below it, left by another program, cannot be deleted and stays.
+	for _, sub := range []string{`\shell\open`, `\shell`, ``} {
+		if registry.DeleteKey(registry.CURRENT_USER, magnetKey+sub) != nil {
+			break
 		}
+	}
+	// What is left must not claim the magnet: links without a command to open them.
+	if k, err := registry.OpenKey(registry.CURRENT_USER, magnetKey, registry.SET_VALUE); err == nil {
+		_ = k.DeleteValue("URL Protocol")
+		k.Close()
 	}
 	return nil
 }
 
-func magnetHandlerRegistered() bool {
+// hideFromLowIntegrity stops sandboxed programs of the same user from reading path: by default
+// Windows only stops them from writing. The file holds the API token.
+func hideFromLowIntegrity(path string) error {
+	sd, err := windows.SecurityDescriptorFromString("S:(ML;;NRNW;;;ME)")
+	if err != nil {
+		return err
+	}
+	sacl, _, err := sd.SACL()
+	if err != nil {
+		return err
+	}
+	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.LABEL_SECURITY_INFORMATION, nil, nil, nil, sacl)
+}
+
+// magnetCommand returns the command this user's magnet links run, "" if none.
+func magnetCommand() string {
 	k, err := registry.OpenKey(registry.CURRENT_USER, magnetKey+`\shell\open\command`, registry.QUERY_VALUE)
 	if err != nil {
-		return false
+		return ""
 	}
 	defer k.Close()
 	v, _, err := k.GetStringValue("")
 	if err != nil {
-		return false
+		return ""
 	}
+	return v
+}
+
+func magnetHandlerRegistered() bool {
 	exe, err := os.Executable()
 	if err != nil {
 		return false // an empty path would match any registered handler
 	}
-	return strings.Contains(strings.ToLower(v), strings.ToLower(exe))
+	return strings.Contains(strings.ToLower(magnetCommand()), strings.ToLower(exe))
+}
+
+// adoptMagnetHandler keeps magnet links opening this app when the user had given them to SirThor.
+func adoptMagnetHandler() {
+	if isLegacyMagnetCommand(magnetCommand()) {
+		_ = registerMagnetHandler()
+	}
+}
+
+// isLegacyMagnetCommand recognises the command SirThor wrote: "C:\...\SirThor.exe" "%1".
+func isLegacyMagnetCommand(cmd string) bool {
+	parts := strings.SplitN(cmd, `"`, 3)
+	return len(parts) == 3 && parts[0] == "" && strings.EqualFold(filepath.Base(parts[1]), legacyName+".exe")
 }
 
 // singleInstance returns false if another instance of the app runs for this user session.
 func singleInstance() (bool, windows.Handle) {
-	name, _ := windows.UTF16PtrFromString(`Local\SirThor-` + currentUserSID())
+	return claimMutex(`Local\` + appName + "-" + currentUserSID())
+}
+
+func claimMutex(mutex string) (bool, windows.Handle) {
+	name, _ := windows.UTF16PtrFromString(mutex)
 	h, err := windows.CreateMutex(nil, false, name)
-	if errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+	// Access denied: it exists, created by an instance running as administrator.
+	if errors.Is(err, windows.ERROR_ALREADY_EXISTS) || errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 		return false, h
 	}
 	return true, h

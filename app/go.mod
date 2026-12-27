@@ -1,9 +1,9 @@
-module github.com/Kei333x/sirthor
+module github.com/Kei333x/locksalot
 
 go 1.27.5
 
 require (
-	github.com/anacrolix/torrent v1.66.0
+	github.com/anacrolix/torrent v1.66.2
 	github.com/jchv/go-webview2 v0.0.0-20260205173254-56598839c808
 	golang.org/x/sys v0.51.0
 	golang.org/x/text v0.45.0

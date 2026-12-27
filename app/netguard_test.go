@@ -273,3 +273,92 @@ func TestIsPublicIP(t *testing.T) {
 		}
 	}
 }
+
+// The uTP and DHT socket follows the same rules as the other sockets: closed without the VPN,
+// silent once the plan is retired, never towards loopback, and the LAN only if allowed.
+func TestListenPeersGuard(t *testing.T) {
+	if _, err := blockedPlan.listenPeers(false)("udp4", "127.0.0.1:0"); err != errNoVPN {
+		t.Fatalf("blocked plan opened a socket: %v", err)
+	}
+	send := func(p *netPlan, allowLAN bool, ip string) error {
+		t.Helper()
+		pc, err := p.listenPeers(allowLAN)("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pc.Close()
+		if ip == "" {
+			p.retired.Store(true)
+			ip = "8.8.8.8"
+		}
+		_, err = pc.WriteTo([]byte("x"), &net.UDPAddr{IP: net.ParseIP(ip), Port: 9})
+		return err
+	}
+	if err := send(&netPlan{}, true, "127.0.0.1"); err != errBlocked {
+		t.Errorf("loopback: %v", err)
+	}
+	if err := send(&netPlan{}, false, "192.168.1.1"); err != errBlocked {
+		t.Errorf("LAN: %v", err)
+	}
+	if err := send(&netPlan{}, true, "192.168.1.1"); err == errBlocked {
+		t.Error("LAN refused although allowed")
+	}
+	if err := send(&netPlan{}, false, ""); err != errNoVPN {
+		t.Errorf("retired plan: %v", err)
+	}
+}
+
+// Connections already open end with their plan, and a dial that finishes late is closed too.
+func TestRetireClosesOpenConnections(t *testing.T) {
+	p := &netPlan{}
+	inner, far := net.Pipe()
+	defer far.Close()
+	c, err := p.track(inner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed, _ := net.Pipe()
+	other, err := p.track(closed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.Close()
+	if len(p.conns) != 1 {
+		t.Errorf("%d connections tracked, want 1", len(p.conns))
+	}
+	p.retire()
+	if _, err := c.Write([]byte("x")); err == nil {
+		t.Error("connection still usable after the plan was retired")
+	}
+	c.Close() // closing it again is harmless
+	late, _ := net.Pipe()
+	if _, err := p.track(late); err != errNoVPN {
+		t.Errorf("late dial = %v, want errNoVPN", err)
+	}
+	if _, err := late.Write([]byte("x")); err == nil {
+		t.Error("late connection left open")
+	}
+}
+
+func TestDNSServersTakeTurns(t *testing.T) {
+	p := &netPlan{}
+	if _, ok := p.dnsServer(); ok {
+		t.Error("a plan without DNS servers returned one")
+	}
+	a, b := netip.MustParseAddr("10.2.0.1"), netip.MustParseAddr("10.2.0.2")
+	p.setDNS([]netip.Addr{a, b}) // known only after the address
+	for i, want := range []netip.Addr{a, b, a} {
+		if got, ok := p.dnsServer(); !ok || got != want {
+			t.Errorf("query %d to %v, want %v", i, got, want)
+		}
+	}
+}
+
+// A list on a share would send the user's Windows credentials to that server at every start.
+func TestBlocklistMustBeLocal(t *testing.T) {
+	for _, p := range []string{`\\192.0.2.1\share\list.txt`, `//192.0.2.1/share/list.txt`, `\\?\UNC\192.0.2.1\share\list.txt`, `list.txt`, `C:list.txt`} {
+		if _, err := loadBlocklist(p); err == nil || !strings.Contains(err.Error(), "drive letter") {
+			t.Errorf("%s: %v", p, err)
+		}
+	}
+}

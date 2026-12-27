@@ -16,7 +16,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -24,6 +23,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/anacrolix/torrent"
 )
 
 //go:embed ui
@@ -31,6 +32,9 @@ var uiFS embed.FS
 
 const csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
 	"media-src 'self'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'"
+
+// tokenHeader carries the API token. Other web pages cannot send it.
+const tokenHeader = "X-Locksalot-Token"
 
 // Server serves the UI, a JSON API and file streams on 127.0.0.1 only.
 type Server struct {
@@ -99,6 +103,7 @@ func (s *Server) httpServer() *http.Server {
 	static := http.FileServerFS(ui)
 	mux.Handle("GET /{$}", static)
 	mux.Handle("GET /app.js", static)
+	mux.Handle("GET /bird.js", static)
 	mux.Handle("GET /style.css", static)
 	mux.HandleFunc("GET /stream/{ih}/{idx}/{name}", s.handleStream)
 	mux.HandleFunc("GET /api/state", s.api(s.handleState))
@@ -122,7 +127,7 @@ func (s *Server) httpServer() *http.Server {
 		ip, err := s.eng.PublicIP(r.Context())
 		return map[string]string{"ip": ip}, err
 	}))
-	if os.Getenv("SIRTHOR_DEBUG") != "" {
+	if debugMode() {
 		mux.HandleFunc("GET /api/debug", s.api(func(*http.Request) (any, error) { return s.eng.DebugStatus(), nil }))
 	}
 	return &http.Server{
@@ -208,7 +213,7 @@ func (s *Server) sameUser(remote string) bool {
 // api wraps JSON endpoints: they need the token header, which other web pages cannot send.
 func (s *Server) api(fn func(r *http.Request) (any, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		tok := r.Header.Get("X-SirThor-Token")
+		tok := r.Header.Get(tokenHeader)
 		if subtle.ConstantTimeCompare([]byte(tok), []byte(s.token)) != 1 {
 			http.Error(w, "missing or invalid token", http.StatusUnauthorized)
 			return
@@ -264,7 +269,11 @@ func validHash(ih string) bool {
 }
 
 func (s *Server) handleState(r *http.Request) (any, error) {
-	snap := s.eng.Snapshot()
+	open := strings.Split(r.URL.Query().Get("files"), ",")
+	snap := s.eng.Snapshot(open...)
+	if hwnd := s.hwnd.Load(); hwnd != 0 {
+		snap.InTray = !windowVisible(hwnd)
+	}
 	for i := range snap.Torrents {
 		t := &snap.Torrents[i]
 		for j := range t.Files {
@@ -300,9 +309,12 @@ func (s *Server) handleAdapters(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A question to the routing table: nothing is sent.
+	best, bestErr := bestInterfaceTo(netip.AddrFrom4([4]byte{1, 1, 1, 1}))
 	out := []adapter{}
 	for _, a := range list {
 		if len(a.IPv4) > 0 {
+			a.Default = bestErr == nil && a.Index == best
 			out = append(out, a)
 		}
 	}
@@ -391,7 +403,19 @@ func (s *Server) handleVLC(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	name := filepath.Base(f.DisplayPath())
+	name := safeFileName(f)
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	// Not responsive: only bytes that passed the hash check count.
+	rd := f.NewReader()
+	defer rd.Close()
+	rd.SetContext(ctx)
+	if err := checkMedia(rd); err != nil {
+		if ctx.Err() != nil {
+			err = errors.New("the parts of the file that VLC needs first have not been downloaded yet: try again in a moment")
+		}
+		return nil, err
+	}
 	return nil, launchVLC(s.streamURL(v.InfoHash, v.Index, name), displayName(name))
 }
 
@@ -427,7 +451,7 @@ func (s *Server) handleExternal(r *http.Request) (any, error) {
 	return nil, nil
 }
 
-// handleRaise shows the window when SirThor is started again without a magnet link, for example
+// handleRaise shows the window when the app is started again without a magnet link, for example
 // while it sits in the tray. It refuses once the app is closing, so the new instance waits for the
 // old one to exit and then starts in its place.
 func (s *Server) handleRaise(r *http.Request) (any, error) {
@@ -456,6 +480,11 @@ func (s *Server) handleMagnetHandler(r *http.Request) (any, error) {
 }
 
 // ---- streaming ----
+
+// safeFileName is the file's name on disk, the one the interface classifies it by.
+func safeFileName(f *torrent.File) string {
+	return filepath.Base(safeRelPathForFile(f.Torrent(), f))
+}
 
 func (s *Server) streamSig(ih string, idx int) string {
 	m := hmac.New(sha256.New, s.key)
@@ -486,7 +515,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	name := filepath.Base(f.DisplayPath())
+	name := safeFileName(f)
 	ext := strings.ToLower(filepath.Ext(name))
 	ct, ok := inlineMediaExt[ext]
 	if !ok {
@@ -500,7 +529,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	rd := f.NewReader()
 	defer rd.Close()
-	rd.SetResponsive()
+	// Not responsive: players only get bytes that passed the hash check, whatever a peer sends.
 	rd.SetReadahead(8 << 20)
 	rd.SetContext(r.Context())
 	http.ServeContent(w, r, "", time.Time{}, struct{ io.ReadSeeker }{rd})

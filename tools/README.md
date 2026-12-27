@@ -5,20 +5,22 @@ needs no extra steps. Regenerate them only if you change the logo, the version o
 
 ## Logo and icon (`mkicon`)
 
-`tools/mkicon` draws the logo (a white Mjölnir on a blue #1c6fb8 square) using only the standard
-library and writes:
+`tools/mkicon` draws the logo (Sir Locksalot, a cockatiel in a knight's helm, on a blue #17508a square) using only
+the standard library. The drawing is in `knight.go`: `knight` from 48 pixels up, the simpler
+`knightSmall` below. It writes:
 
-- `assets/sirthor.ico` (16, 20, 24, 32, 40, 48, 64 as 32-bit BMP, 256 as PNG)
-- `assets/sirthor-<size>.png`
-- `app/ui/logo.svg`
+- `assets/locksalot.ico` (16, 20, 24, 32, 40, 48, 64 as 32-bit BMP, 256 as PNG)
+- `assets/locksalot-<size>.png`
+- `assets/locksalot.svg`
 
 ```powershell
 cd tools\mkicon
 go run . -root ..\..
 ```
 
-The printed SVG must also be copied by hand into `app/ui/index.html` (the logo in the header and
-the `data:` favicon), because the only static files the server serves are `/`, `/app.js` and `/style.css`.
+The bird in the window is drawn by `app/ui/bird.js`, and the `data:` favicon is in
+`app/ui/index.html`: change them by hand if the character changes. The only static files the server
+serves are `/`, `/app.js`, `/bird.js` and `/style.css`.
 
 ## Windows resources (`winres`)
 
@@ -37,10 +39,11 @@ Update the version in `winres.json` (`fixed` and `info`) for every release.
 
 ## Third-party notices (`notices`)
 
-`tools/notices` lists the modules that end up inside `SirThor.exe` (`go list -deps` on the Windows
+`tools/notices` lists the modules that end up inside `Locksalot.exe` (`go list -deps` on the Windows
 build) and writes `THIRD-PARTY-NOTICES.txt` in the repository root: version, license, source
-address and full license text of each one. Regenerate it after every change to `app/go.mod` and
-attach it to every release together with `LICENSE`.
+address and full license text of each one, including the licenses of components bundled inside a
+module (such as Microsoft's WebView2Loader in go-webview2). Regenerate it after every change to `app/go.mod` and
+attach it to every release together with `LICENSE` and `BRAND.md`.
 
 ```powershell
 cd tools\notices

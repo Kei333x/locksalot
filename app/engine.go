@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"net/http"
@@ -40,12 +42,14 @@ type Engine struct {
 
 	mu        sync.Mutex
 	settings  Settings
+	setup     bool // first start: nothing leaves until the settings are saved once
 	netKey    string
 	root      string
 	cl        *torrent.Client
 	stor      storage.ClientImplCloser
+	pieces    storage.PieceCompletion
 	plan      *netPlan
-	state     string // running | stopped | vpn-missing | error
+	state     string // running | stopped | setup | vpn-missing | error
 	stateMsg  string
 	items     map[string]*item
 	order     []string
@@ -54,6 +58,7 @@ type Engine struct {
 	downLimit *rate.Limiter
 	upLimit   *rate.Limiter
 	lastSave  time.Time
+	lastTick  time.Time // when refreshLocked last measured the speeds
 
 	warning string // non-blocking network advice shown in the UI
 
@@ -66,7 +71,12 @@ type Engine struct {
 	// V-18: after an unclean exit every saved torrent is re-hashed once, one at a time, before
 	// it uploads or is reported complete. The running marker stays until all are verified.
 	verifyNeeded map[string]bool
-	verifyCh     chan verifyJob
+
+	// Torrents the storage has never opened, by infohash: see checkNothingThere. Read with the
+	// client lock held, so not under mu.
+	fresh    sync.Map
+	verifyCh chan verifyJob
+	markCh   chan markJob
 
 	// The client is restarted automatically while the VPN is up but the last start failed.
 	retryAt    time.Time
@@ -74,7 +84,7 @@ type Engine struct {
 
 	publicIP    string
 	publicIPAt  time.Time
-	publicIPKey string
+	publicIPVia *netPlan // the answer only holds for the plan it was asked through
 
 	// The parsed user blocklist, kept so that a restart does not parse it again under the lock.
 	blocklistPath string
@@ -88,7 +98,7 @@ type Engine struct {
 	closed bool
 }
 
-var errClosing = errors.New("SirThor is closing")
+var errClosing = errors.New("Locksalot is closing")
 
 type item struct {
 	rec       record
@@ -102,7 +112,10 @@ type item struct {
 	lastDown  int64
 	speedUp   float64
 	speedDn   float64
-	marked    map[int]bool // files that already received the Mark of the Web
+	marked    map[int]bool // files that received the Mark of the Web, or are queued for it
+	markFails map[int]int
+	files     []fileMeta // computed once the metadata is known
+	lastFiles []FileView // as last seen with the client running
 	seedDone  bool
 	verifying bool // waiting for, or running, the post-crash data check
 	incognito bool // added in incognito: never saved, and forgotten when incognito ends
@@ -112,6 +125,22 @@ type verifyJob struct {
 	it *item
 	t  *torrent.Torrent
 }
+
+// fileMeta is what the views need to know about a file and never changes.
+type fileMeta struct {
+	rel, path, media string
+	dangerous        bool
+}
+
+type markJob struct {
+	it   *item
+	file int
+	path string
+}
+
+// maxMarkTries bounds the attempts on a file that cannot take the mark: a missing file, or a disk
+// without named streams (exFAT). One attempt a second leaves an antivirus time to let go.
+const maxMarkTries = 60
 
 type pendingAdd struct {
 	ID     string `json:"id"`
@@ -147,6 +176,8 @@ type TorrentView struct {
 	Ratio    float64    `json:"ratio"`
 	ETA      int64      `json:"eta"`
 	Files    []FileView `json:"files"`
+	// FileCount is set by Snapshot, which leaves out the files of the torrents not asked for.
+	FileCount int `json:"fileCount"`
 }
 
 func newEngine(st *store) *Engine {
@@ -161,15 +192,20 @@ func newEngine(st *store) *Engine {
 
 		verifyNeeded: map[string]bool{},
 		verifyCh:     make(chan verifyJob, 4096),
+		markCh:       make(chan markJob, 1024),
 	}
 	if serr != nil {
 		e.settingsNotice = "Settings could not be read (" + serr.Error() + "): to be safe, downloads run only through the VPN. Check the settings and save them."
 	}
+	// Nothing saved yet: the user has not chosen how to connect.
+	e.setup = serr == nil && (s.Unconfirmed || !exists(st.settingsPath()))
 	e.applyLimits()
-	_, err := os.Stat(st.runningMarker())
+	// Empty after a crash. A clean exit leaves the torrents still to be checked, if any (R13).
+	left, err := os.ReadFile(st.runningMarker())
 	unclean := err == nil
 	_ = os.WriteFile(st.runningMarker(), nil, 0o600)
 	go e.verifyWorker()
+	go e.markWorker()
 	if !s.Incognito {
 		recs, rerr := st.loadRecords()
 		if rerr != nil {
@@ -188,12 +224,24 @@ func newEngine(st *store) *Engine {
 			}
 			e.items[r.InfoHash] = &item{rec: r, baseUp: r.Uploaded, baseDown: r.Downloaded, marked: map[int]bool{}}
 			e.order = append(e.order, r.InfoHash)
-			if unclean {
+			if r.Fresh {
+				e.fresh.Store(r.InfoHash, true)
+				continue // nothing on disk to check
+			}
+			if _, err := os.Stat(st.torrentFile(r.InfoHash)); err != nil && r.Magnet != "" {
+				continue // no metadata yet: the same
+			}
+			if unclean && (len(left) == 0 || strings.Contains(string(left), r.InfoHash)) {
 				e.verifyNeeded[r.InfoHash] = true
 			}
 		}
 	}
 	return e
+}
+
+func exists(p string) bool {
+	_, err := os.Stat(p)
+	return !errors.Is(err, fs.ErrNotExist)
 }
 
 func (e *Engine) Start() {
@@ -231,6 +279,12 @@ func (e *Engine) startLocked() {
 	}
 	s := e.settings
 	e.netKey = s.networkKey()
+	if e.setup {
+		// Joining the DHT now would show the real address before a VPN could be chosen.
+		currentPlan.Store(blockedPlan)
+		e.setState("setup", "")
+		return
+	}
 	// Until a bound plan exists, nothing may leave when a VPN is required (R1).
 	if s.VPNAdapter != "" || s.RequireVPN {
 		currentPlan.Store(blockedPlan)
@@ -252,7 +306,8 @@ func (e *Engine) startLocked() {
 			e.setState("vpn-missing", fmt.Sprintf("The VPN \"%s\" is not active: downloads are stopped until it is back.", s.VPNAdapter))
 			return
 		}
-		plan = &netPlan{bindIP: a.IPv4[0], ifIndex: a.Index, dns: a.DNS}
+		plan = &netPlan{bindIP: a.IPv4[0], ifIndex: a.Index}
+		plan.setDNS(a.DNS)
 	} else if s.RequireVPN {
 		msg := "You chose to download only through the VPN: select the VPN adapter in the settings."
 		if e.settingsNotice != "" {
@@ -285,11 +340,12 @@ func (e *Engine) startLocked() {
 	stor := validatingStorage{
 		ClientImplCloser: storage.NewFileOpts(storage.NewFileClientOpts{
 			ClientBaseDir:   root,
-			FilePathMaker:   func(o storage.FilePathMakerOpts) string { return safeRelPath(o.Info, o.File) },
+			FilePathMaker:   pathMaker(),
 			PieceCompletion: pc,
 			Logger:          slog.New(slog.DiscardHandler),
 		}),
-		root: root,
+		root:  root,
+		fresh: &e.fresh,
 		onReject: func(ih metainfo.Hash, err error) {
 			go e.rejectTorrent(ih.HexString(), err)
 		},
@@ -321,6 +377,7 @@ func (e *Engine) startLocked() {
 		cfg.HTTPDialContext = plan.guardedDial
 		cfg.TrackerDialContext = plan.guardedDial
 		cfg.TrackerListenPacket = plan.listenPacket
+		cfg.ListenPacket = plan.listenPeers(s.AllowLANPeers)
 		// Generic identity instead of the library's own "-GT0003-" / "go.torrent".
 		cfg.Bep20 = "-LT20B0-"
 		cfg.ExtendedHandshakeClientVersion = "libtorrent/2.0.11"
@@ -345,7 +402,7 @@ func (e *Engine) startLocked() {
 	if plan.bound() {
 		cl.AddDialer(tcpPeerDialer{plan: plan, allowLAN: s.AllowLANPeers})
 	}
-	e.cl, e.stor, e.plan = cl, stor, plan
+	e.cl, e.stor, e.pieces, e.plan = cl, stor, pc, plan
 	e.setState("running", "")
 	for _, ih := range e.order {
 		e.attachLocked(e.items[ih])
@@ -382,15 +439,15 @@ func (e *Engine) stopLocked(state, msg string) {
 		it.ready = false
 		it.speedDn, it.speedUp = 0, 0
 	}
-	e.persistLocked(true)
+	e.persistLocked()
 	if e.cl != nil {
 		// Close returns while tracker announces may still be dialing: they must fail closed.
-		e.plan.retired.Store(true)
+		e.plan.retire()
 		e.cl.Close()
 		e.stor.Close()
-		e.cl, e.stor = nil, nil
+		e.cl, e.stor, e.pieces = nil, nil, nil
 	}
-	if e.settings.VPNAdapter != "" || e.settings.RequireVPN {
+	if e.setup || e.settings.VPNAdapter != "" || e.settings.RequireVPN {
 		currentPlan.Store(blockedPlan)
 	}
 	e.warning = ""
@@ -406,9 +463,13 @@ func (e *Engine) Close() {
 	}
 	e.closed = true
 	e.stopLocked("stopped", "")
-	// Keep the marker while some torrent still needs its post-crash check (R13).
+	// Keep the marker while some torrent still needs its post-crash check (R13), and name them: the
+	// others are fine and must not be checked again at every start.
 	if len(e.verifyNeeded) == 0 {
 		_ = os.Remove(e.st.runningMarker())
+	} else {
+		left := strings.Join(slices.Sorted(maps.Keys(e.verifyNeeded)), "\n")
+		_ = os.WriteFile(e.st.runningMarker(), []byte(left), 0o600)
 	}
 }
 
@@ -442,7 +503,7 @@ func (e *Engine) attachLocked(it *item) {
 		it.err = "Invalid torrent: " + err.Error()
 		return
 	}
-	filterSpec(spec)
+	filterSpec(spec, e.settings.AllowLANPeers)
 	spec.DisallowDataDownload = it.rec.Paused
 	it.verifying = e.verifyNeeded[it.rec.InfoHash]
 	spec.DisallowDataUpload = it.rec.Paused || it.seedDone || it.verifying
@@ -451,12 +512,34 @@ func (e *Engine) attachLocked(it *item) {
 		it.err = err.Error()
 		return
 	}
-	if it.rec.Paused {
+	if it.rec.Paused || it.seedDone {
 		t.SetMaxEstablishedConns(0)
 	}
 	it.t, it.err = t, ""
 	it.lastUp, it.lastDown = 0, 0
+	// The library only logs a full disk and stops, and the torrent would seem to be downloading.
+	t.SetOnWriteChunkError(func(err error) { e.writeFailed(it, t, err) })
 	go e.whenInfo(it, t)
+}
+
+// writeFailed pauses a torrent whose data cannot be written. The library calls it on a goroutine.
+func (e *Engine) writeFailed(it *item, t *torrent.Torrent, cause error) {
+	defer recoverQuiet()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if it.t != t || it.rec.Paused {
+		return
+	}
+	it.err = "Paused, the data could not be written to the disk: " + cause.Error()
+	e.pauseLocked(it)
+	e.persistLocked()
+}
+
+func (e *Engine) pauseLocked(it *item) {
+	it.rec.Paused = true
+	it.t.DisallowDataDownload()
+	it.t.DisallowDataUpload()
+	it.t.SetMaxEstablishedConns(0)
 }
 
 // rejectTorrent drops a torrent whose metadata validatingStorage refused. It runs on its own
@@ -477,8 +560,15 @@ func (e *Engine) rejectTorrent(ih string, cause error) {
 	it.err = "Torrent rejected: " + cause.Error()
 }
 
-// filterSpec keeps only tracker and web seed URLs with schemes the app handles.
-func filterSpec(spec *torrent.TorrentSpec) {
+// filterSpec keeps only tracker and web seed URLs with schemes the app handles, and the peers a
+// magnet names (x.pe) only when they are allowed IPv4 addresses. The library skips its blocklist
+// when the port is not a number: "127.0.0.1:http" would reach this computer, and a host name
+// would be resolved to any address.
+func filterSpec(spec *torrent.TorrentSpec, allowLAN bool) {
+	spec.PeerAddrs = slices.DeleteFunc(spec.PeerAddrs, func(a string) bool {
+		ap, err := netip.ParseAddrPort(a)
+		return err != nil || ap.Port() == 0 || !ap.Addr().Unmap().Is4() || !peerAddrAllowed(ap.Addr(), allowLAN)
+	})
 	var tiers [][]string
 	for _, tier := range spec.Trackers {
 		var ok []string
@@ -530,10 +620,19 @@ func (e *Engine) whenInfo(it *item, t *torrent.Torrent) {
 	}
 	if !e.settings.Incognito && !it.incognito && it.mi != nil {
 		if _, err := os.Stat(e.st.torrentFile(it.rec.InfoHash)); err != nil {
-			_ = os.MkdirAll(e.st.metainfoDir(), 0o700)
-			_ = os.WriteFile(e.st.torrentFile(it.rec.InfoHash), it.mi, 0o600)
+			_ = e.st.saveTorrent(it.rec.InfoHash, it.mi)
 		}
 	}
+	if it.rec.Fresh {
+		if err := e.checkOverlapLocked(it, e.root); err != nil {
+			t.Drop()
+			it.t = nil
+			it.err = "Torrent rejected: " + err.Error()
+			return
+		}
+		it.rec.Fresh = false
+	}
+	it.files = filesMeta(t)
 	it.rec.Name = info.BestName()
 	desel := map[int]bool{}
 	for _, i := range it.rec.Deselected {
@@ -541,8 +640,8 @@ func (e *Engine) whenInfo(it *item, t *torrent.Torrent) {
 	}
 	if !it.rec.Screened {
 		// Files Explorer parses on its own start deselected; the user can still pick them.
-		for i, f := range t.Files() {
-			if !desel[i] && isExplorerParsed(filepath.Base(safeRelPathForFile(t, f))) {
+		for i := range it.files {
+			if !desel[i] && isExplorerParsed(filepath.Base(it.files[i].rel)) {
 				desel[i] = true
 				it.rec.Deselected = append(it.rec.Deselected, i)
 			}
@@ -568,28 +667,37 @@ func (e *Engine) whenInfo(it *item, t *torrent.Torrent) {
 	} else {
 		e.checkSpaceLocked(it)
 	}
-	e.persistLocked(true)
+	e.persistLocked()
 }
+
+var freeSpaceIn = freeSpace // replaced in tests
 
 // checkSpaceLocked pauses a torrent whose remaining selected data does not fit on the disk.
 func (e *Engine) checkSpaceLocked(it *item) {
 	if it.t == nil || !it.ready {
 		return
 	}
-	desel := map[int]bool{}
-	for _, i := range it.rec.Deselected {
-		desel[i] = true
-	}
+	desel := it.deselected()
 	var need int64
 	for i, f := range it.t.Files() {
-		if !desel[i] {
-			need += f.Length() - f.BytesCompleted()
+		if desel[i] {
+			continue
 		}
+		// Windows gives a file all the space up to its highest written byte: the free space has
+		// already paid for that part, even where the pieces are missing.
+		have := f.BytesCompleted()
+		if p, ok := e.filePathLocked(it, i); ok {
+			for _, c := range []string{p, p + ".part"} {
+				if fi, err := os.Lstat(c); err == nil && fi.Mode().IsRegular() {
+					have = max(have, fi.Size())
+				}
+			}
+		}
+		need += max(0, f.Length()-have)
 	}
-	if free, err := freeSpace(e.root); err == nil && need > int64(free) {
+	if free, err := freeSpaceIn(e.root); err == nil && need > int64(free) {
 		it.err = fmt.Sprintf("Not enough disk space: %s needed, %s free.", humanBytes(need), humanBytes(int64(free)))
-		it.rec.Paused = true
-		it.t.DisallowDataDownload()
+		e.pauseLocked(it)
 	}
 }
 
@@ -598,6 +706,30 @@ func (e *Engine) checkSpaceLocked(it *item) {
 func (e *Engine) verifyWorker() {
 	for job := range e.verifyCh {
 		e.runVerify(job)
+	}
+}
+
+// markWorker writes the Mark of the Web without the lock: after a start every completed file is
+// checked, and thousands of them would freeze the interface.
+func (e *Engine) markWorker() {
+	for job := range e.markCh {
+		e.runMark(job)
+	}
+}
+
+func (e *Engine) runMark(job markJob) {
+	defer recoverQuiet()
+	if err := writeMarkOfTheWeb(job.path); err == nil {
+		setNotContentIndexed(job.path)
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if job.it.markFails == nil {
+		job.it.markFails = map[int]int{}
+	}
+	if job.it.markFails[job.file]++; job.it.markFails[job.file] < maxMarkTries {
+		delete(job.it.marked, job.file) // the next tick queues it again
 	}
 }
 
@@ -629,6 +761,7 @@ func (e *Engine) runVerify(job verifyJob) {
 
 var (
 	errNotFound      = errors.New("torrent not found")
+	errPausedFile    = errors.New("this torrent is paused: resume it to play a file that is not complete")
 	errStillDeleting = errors.New("this torrent's files are still being deleted: try again in a few seconds")
 )
 
@@ -664,12 +797,13 @@ func (e *Engine) AddMagnet(m string) (string, error) {
 	if e.deleting[ih] {
 		return "", errStillDeleting
 	}
-	it := &item{rec: record{InfoHash: ih, Magnet: strings.TrimSpace(m), Name: spec.DisplayName, Added: time.Now()},
+	it := &item{rec: record{InfoHash: ih, Magnet: strings.TrimSpace(m), Name: spec.DisplayName, Fresh: true, Added: time.Now()},
 		marked: map[int]bool{}, incognito: e.settings.Incognito}
 	e.items[ih] = it
 	e.order = append(e.order, ih)
+	e.fresh.Store(ih, true)
 	e.attachLocked(it)
-	e.persistLocked(true)
+	e.persistLocked()
 	return ih, nil
 }
 
@@ -696,23 +830,42 @@ func (e *Engine) AddTorrentFile(data []byte) (string, error) {
 	}
 	ih := m.HashInfoBytes().HexString()
 	e.mu.Lock()
+	_, known := e.items[ih]
+	e.mu.Unlock()
+	if !known {
+		if err := checkNothingThere(&info, root); err != nil {
+			return "", fmt.Errorf("torrent not added: %w", err)
+		}
+	}
+	e.mu.Lock()
 	defer e.mu.Unlock()
-	if _, ok := e.items[ih]; ok {
+	if it, ok := e.items[ih]; ok {
+		if it.t == nil && it.err != "" {
+			// Its saved .torrent may be the problem: this one is good.
+			it.mi = data
+			if !e.settings.Incognito && !it.incognito {
+				_ = e.st.saveTorrent(ih, data)
+			}
+			e.attachLocked(it)
+		}
 		return ih, nil
 	}
 	if e.deleting[ih] {
 		return "", errStillDeleting
 	}
-	it := &item{rec: record{InfoHash: ih, Name: info.BestName(), Added: time.Now()}, mi: data, marked: map[int]bool{},
+	it := &item{rec: record{InfoHash: ih, Name: info.BestName(), Fresh: true, Added: time.Now()}, mi: data, marked: map[int]bool{},
 		incognito: e.settings.Incognito}
+	if err := e.checkOverlapLocked(it, root); err != nil {
+		return "", fmt.Errorf("torrent not added: %w", err)
+	}
 	e.items[ih] = it
 	e.order = append(e.order, ih)
+	e.fresh.Store(ih, true)
 	if !e.settings.Incognito {
-		_ = os.MkdirAll(e.st.metainfoDir(), 0o700)
-		_ = os.WriteFile(e.st.torrentFile(ih), data, 0o600)
+		_ = e.st.saveTorrent(ih, data)
 	}
 	e.attachLocked(it)
-	e.persistLocked(true)
+	e.persistLocked()
 	return ih, nil
 }
 
@@ -733,16 +886,23 @@ func (e *Engine) SetPaused(ih string, paused bool) error {
 			t.DisallowDataUpload()
 			t.SetMaxEstablishedConns(0)
 		} else {
-			t.SetMaxEstablishedConns(defaultMaxConns)
 			t.AllowDataDownload()
-			if !it.seedDone && !it.verifying {
-				t.AllowDataUpload()
+			// Seeding is over: resuming must not reopen the connections the seed policy closed.
+			if !it.seedDone {
+				t.SetMaxEstablishedConns(defaultMaxConns)
+				if !it.verifying {
+					t.AllowDataUpload()
+				}
+			}
+			if !it.verifying { // otherwise checked at the end of the verification
+				e.checkSpaceLocked(it)
 			}
 		}
 	} else if !paused {
 		e.attachLocked(it)
 	}
-	e.persistLocked(true)
+	e.refreshLocked()
+	e.persistLocked()
 	return nil
 }
 
@@ -764,20 +924,33 @@ func (e *Engine) SetFileSelected(ih string, index int, selected bool) error {
 		files := it.t.Files()
 		if selected {
 			files[index].Download()
-			if it.seedDone {
-				// The seed policy had closed every connection: reopen them, or the file never starts (R7).
-				it.seedDone = false
-				it.t.SetMaxEstablishedConns(defaultMaxConns)
-				if !it.rec.Paused && !it.verifying {
-					it.t.AllowDataUpload()
-				}
+			it.leaveSeedDone()
+			if !it.rec.Paused && !it.verifying {
+				e.checkSpaceLocked(it)
 			}
 		} else {
 			files[index].SetPriority(torrent.PiecePriorityNone)
 		}
 	}
-	e.persistLocked(true)
+	e.refreshLocked() // the next poll must not show the old choice
+	e.persistLocked()
 	return nil
+}
+
+// leaveSeedDone reopens the connections the seed policy had closed, because there is something to
+// download again: without them the file would never start (R7).
+func (it *item) leaveSeedDone() {
+	if !it.seedDone {
+		return
+	}
+	it.seedDone = false
+	if it.rec.Paused {
+		return // SetPaused does the rest on resume
+	}
+	it.t.SetMaxEstablishedConns(defaultMaxConns)
+	if !it.verifying {
+		it.t.AllowDataUpload()
+	}
 }
 
 // fileCountLocked returns how many files the torrent has, from the running torrent or from its
@@ -838,8 +1011,12 @@ func (e *Engine) forget(ih string, deleteFiles bool) (string, []string, error) {
 	var paths []string
 	if deleteFiles {
 		var err error
-		if paths, err = e.dataPathsLocked(it, root); err != nil {
-			return "", nil, err
+		if !it.rec.Fresh { // otherwise nothing was written: whatever is there is the user's
+			if paths, err = e.dataPathsLocked(it, root); err != nil {
+				return "", nil, err
+			}
+			used := e.pathsOfOthersLocked(it, root)
+			paths = slices.DeleteFunc(paths, func(p string) bool { return used[strings.ToLower(p)] })
 		}
 	}
 	if it.t != nil {
@@ -848,6 +1025,7 @@ func (e *Engine) forget(ih string, deleteFiles bool) (string, []string, error) {
 	}
 	delete(e.items, ih)
 	delete(e.verifyNeeded, ih)
+	e.fresh.Delete(ih)
 	if len(paths) > 0 {
 		if e.deleting == nil {
 			e.deleting = map[string]bool{}
@@ -856,8 +1034,61 @@ func (e *Engine) forget(ih string, deleteFiles bool) (string, []string, error) {
 	}
 	e.order = slices.DeleteFunc(e.order, func(s string) bool { return s == ih })
 	_ = os.Remove(e.st.torrentFile(ih))
-	e.persistLocked(true)
+	e.forgetPiecesLocked(ih)
+	e.persistLocked()
 	return root, paths, nil
+}
+
+// forgetPiecesLocked deletes the torrent's entry from the piece database, which would otherwise
+// keep the infohash of every torrent ever removed (V-07).
+func (e *Engine) forgetPiecesLocked(ih string) {
+	pc := e.pieces
+	if pc == nil {
+		// The client is stopped. Opening the database would create it: only if it is there.
+		if entries, err := os.ReadDir(e.st.completionDir()); err != nil || len(entries) == 0 {
+			return
+		}
+		var err error
+		if pc, err = storage.NewBoltPieceCompletion(e.st.completionDir()); err != nil {
+			return
+		}
+		defer pc.Close()
+	}
+	var h metainfo.Hash
+	if d, ok := pc.(storage.PieceCompletionTorrentDeleter); ok && h.FromHexString(ih) == nil {
+		_ = d.DeleteTorrent(h)
+	}
+}
+
+// pathsOfOthersLocked returns, in lower case, every path the other torrents of the list may write:
+// the same content published twice has two infohashes but one place on disk.
+func (e *Engine) pathsOfOthersLocked(it *item, root string) map[string]bool {
+	used := map[string]bool{}
+	for _, other := range e.items {
+		if other == it {
+			continue
+		}
+		ps, _ := e.dataPathsLocked(other, root)
+		for _, p := range ps {
+			used[strings.ToLower(p)] = true
+		}
+	}
+	return used
+}
+
+// checkOverlapLocked refuses a new torrent that would write the files of another one in the list.
+func (e *Engine) checkOverlapLocked(it *item, root string) error {
+	paths, err := e.dataPathsLocked(it, root)
+	if err != nil {
+		return err
+	}
+	used := e.pathsOfOthersLocked(it, root)
+	for _, p := range paths {
+		if used[strings.ToLower(p)] {
+			return fmt.Errorf("another torrent in the list already uses %s", p)
+		}
+	}
+	return nil
 }
 
 func (e *Engine) dataRootLocked() string {
@@ -879,6 +1110,9 @@ func (e *Engine) dataPathsLocked(it *item, root string) ([]string, error) {
 			mi, _ = os.ReadFile(e.st.torrentFile(it.rec.InfoHash))
 		}
 		if mi == nil {
+			if it.rec.Magnet == "" {
+				return nil, errors.New("cannot read the torrent to find its files")
+			}
 			return nil, nil // metadata never arrived: nothing was written
 		}
 		m, err := metainfo.Load(bytes.NewReader(mi))
@@ -893,8 +1127,12 @@ func (e *Engine) dataPathsLocked(it *item, root string) ([]string, error) {
 	}
 	var paths []string
 	files := info.UpvertedFiles()
+	dir := torrentDirName(info)
 	for i := range files {
-		p := filepath.Join(root, safeRelPath(info, &files[i]))
+		if isPadding(&files[i]) {
+			continue
+		}
+		p := filepath.Join(root, safeRelPathIn(dir, &files[i]))
 		if isInside(root, p) {
 			paths = append(paths, p, p+".part")
 		}
@@ -905,7 +1143,8 @@ func (e *Engine) dataPathsLocked(it *item, root string) ([]string, error) {
 func deleteData(root string, paths []string) {
 	defer recoverQuiet()
 	for _, p := range paths {
-		if isInside(root, p) {
+		// A folder replaced by a junction since the download would lead the deletion elsewhere.
+		if isInside(root, p) && checkNoReparsePoints(root, filepath.Dir(p)) == nil {
 			removeWithRetry(p)
 		}
 	}
@@ -920,15 +1159,14 @@ func deleteData(root string, paths []string) {
 
 // filePathLocked returns where file i is (or will be) on disk.
 func (e *Engine) filePathLocked(it *item, i int) (string, bool) {
-	if it.t == nil || !it.ready {
+	if it.files == nil && (it.t == nil || !it.ready) || e.root == "" {
 		return "", false
 	}
-	files := it.t.Files()
+	files := it.metaLocked()
 	if i < 0 || i >= len(files) {
 		return "", false
 	}
-	fi := files[i].FileInfo()
-	p := filepath.Join(e.root, safeRelPath(it.t.Info(), &fi))
+	p := filepath.Join(e.root, files[i].rel)
 	if !isInside(e.root, p) {
 		return "", false
 	}
@@ -967,6 +1205,10 @@ func (e *Engine) File(ih string, i int) (*torrent.File, error) {
 	if i < 0 || i >= len(files) {
 		return nil, errNotFound
 	}
+	if it.rec.Paused && files[i].BytesCompleted() < files[i].Length() {
+		// The missing pieces would never come, and the player would wait forever.
+		return nil, errPausedFile
+	}
 	return files[i], nil
 }
 
@@ -979,6 +1221,7 @@ func (e *Engine) Settings() Settings {
 // UpdateSettings saves the new settings and restarts the client when a network setting changed.
 func (e *Engine) UpdateSettings(s Settings) error {
 	s.normalize()
+	s.Unconfirmed = false
 	if s.DownloadDir != "" {
 		if _, err := checkDownloadRoot(s.DownloadDir); err != nil {
 			return err
@@ -998,6 +1241,7 @@ func (e *Engine) UpdateSettings(s Settings) error {
 	if err := e.st.saveSettings(s); err != nil {
 		return err
 	}
+	e.setup = false
 	if blocklist != nil {
 		e.blocklistPath, e.blocklist = s.BlocklistFile, blocklist
 	}
@@ -1005,19 +1249,38 @@ func (e *Engine) UpdateSettings(s Settings) error {
 	if wasIncognito && !s.Incognito {
 		// Before the new settings apply, or stopLocked would save these torrents.
 		e.forgetIncognitoLocked()
+		// Entering incognito had deleted the saved .torrent files: without them the torrents still
+		// in the list could not start again.
+		for ih, it := range e.items {
+			if it.mi != nil {
+				_ = e.st.saveTorrent(ih, it.mi)
+			}
+		}
 	}
 	e.settings = s
 	e.applyLimits()
 	e.settingsNotice = ""
 	entering := s.Incognito && !wasIncognito
+	if entering {
+		// The saved .torrent files are about to go: keep in memory the ones still to be read.
+		for ih, it := range e.items {
+			if it.mi == nil {
+				it.mi, _ = os.ReadFile(e.st.torrentFile(ih))
+			}
+		}
+	}
+	var cleared error
 	if s.networkKey() != e.netKey || e.cl == nil || entering {
 		e.stopLocked("stopped", "")
 		if entering {
 			// Entering incognito removes the saved history. The client is stopped first because
 			// Windows cannot delete the piece database while it is open (R4).
-			_ = e.st.clearHistory()
+			cleared = e.clearSavedLocked()
 		}
 		e.startLocked()
+	}
+	if cleared != nil {
+		return fmt.Errorf("incognito mode is on, but part of the saved history could not be deleted: %w", cleared)
 	}
 	return nil
 }
@@ -1036,6 +1299,7 @@ func (e *Engine) forgetIncognitoLocked() {
 		}
 		delete(e.items, ih)
 		delete(e.verifyNeeded, ih)
+		e.fresh.Delete(ih)
 	}
 	e.order = slices.DeleteFunc(e.order, func(ih string) bool { return e.items[ih] == nil })
 }
@@ -1057,12 +1321,23 @@ func (e *Engine) ClearHistory() error {
 	e.stopLocked(state, msg)
 	e.items = map[string]*item{}
 	e.order = nil
+	e.fresh.Clear()
 	clear(e.verifyNeeded)
-	err := e.st.clearHistory()
+	err := e.clearSavedLocked()
 	if running {
 		e.startLocked()
 	}
 	return err
+}
+
+// clearSavedLocked deletes the saved history. An unreadable torrents.json goes with it, so its
+// notice ends and the list can be saved again.
+func (e *Engine) clearSavedLocked() error {
+	if err := e.st.clearHistory(); err != nil {
+		return err
+	}
+	e.recordsNotice, e.noPersist = "", false
+	return nil
 }
 
 func (e *Engine) QueueExternal(m string) (pendingAdd, error) {
@@ -1153,26 +1428,31 @@ func (e *Engine) tick(n int) {
 	if probe != nil && probe.name == e.settings.VPNAdapter {
 		e.checkVPNLocked(probe.a, probe.ok)
 	}
+	if e.cl == nil && e.state == "error" && e.settings.VPNAdapter == "" && !time.Now().Before(e.retryAt) {
+		// For example a USB drive that was not plugged in yet, or a busy port.
+		e.startLocked()
+		e.scheduleRetryLocked()
+	}
 	e.refreshLocked()
 	if time.Since(e.lastSave) > 15*time.Second {
-		e.persistLocked(false)
+		e.persistLocked()
 	}
 }
 
-// networkWarning reports conditions that do not leak SirThor's own traffic but that the user
+// networkWarning reports conditions that do not leak the app's own traffic but that the user
 // should know about: the VPN is not Windows' default route, or an IPv6 tunnel is active.
 func networkWarning(plan *netPlan, running bool) string {
 	var w []string
 	if running && plan.bound() {
 		if idx, err := bestInterfaceTo(netip.MustParseAddr("1.1.1.1")); err == nil && idx != plan.ifIndex {
-			w = append(w, "The VPN is not Windows' default route: SirThor's traffic stays bound to the VPN, but other programs' traffic does not.")
+			w = append(w, "The VPN is not Windows' default route: Locksalot's traffic stays bound to the VPN, but other programs' traffic does not.")
 		}
 	}
 	if list, err := listAdapters(); err == nil {
 		for _, a := range list {
 			d := strings.ToLower(a.Name + " " + a.Desc)
 			if a.Up && (strings.Contains(d, "teredo") || strings.Contains(d, "6to4") || strings.Contains(d, "isatap")) {
-				w = append(w, "A Windows IPv6 tunnel is active ("+a.Name+"): SirThor uses IPv4 only, but other programs may bypass the VPN.")
+				w = append(w, "A Windows IPv6 tunnel is active ("+a.Name+"): Locksalot uses IPv4 only, but other programs may bypass the VPN.")
 				break
 			}
 		}
@@ -1225,6 +1505,8 @@ func (e *Engine) checkVPNLocked(a adapter, ok bool) {
 		// Keep trying while the VPN is up: a fresh VPN address may not be usable yet (R3).
 		e.startLocked()
 		e.scheduleRetryLocked()
+	case e.cl != nil:
+		e.plan.setDNS(a.DNS)
 	}
 }
 
@@ -1244,6 +1526,17 @@ func (e *Engine) scheduleRetryLocked() {
 }
 
 func (e *Engine) refreshLocked() {
+	// The speeds use the time really elapsed: a tick can come late (a restart holding the lock),
+	// and user actions refresh the views in between, too soon to measure anything.
+	now := time.Now()
+	secs := 1.0
+	if !e.lastTick.IsZero() {
+		secs = now.Sub(e.lastTick).Seconds()
+	}
+	measure := secs >= 0.5
+	if measure {
+		e.lastTick = now
+	}
 	views := make([]TorrentView, 0, len(e.order))
 	for _, ih := range e.order {
 		it := e.items[ih]
@@ -1253,6 +1546,8 @@ func (e *Engine) refreshLocked() {
 		}
 		t := it.t
 		switch {
+		case t == nil && it.rec.Paused:
+			v.State = "paused"
 		case it.err != "" && t == nil:
 			v.State = "error"
 		case t == nil:
@@ -1267,11 +1562,13 @@ func (e *Engine) refreshLocked() {
 			st := t.Stats()
 			up := st.BytesWrittenData.Int64()
 			down := st.BytesReadUsefulData.Int64()
-			if it.lastUp != 0 || it.lastDown != 0 {
-				it.speedUp = 0.6*it.speedUp + 0.4*float64(up-it.lastUp)
-				it.speedDn = 0.6*it.speedDn + 0.4*float64(down-it.lastDown)
+			if measure && (it.lastUp != 0 || it.lastDown != 0) {
+				it.speedUp = 0.6*it.speedUp + 0.4*float64(up-it.lastUp)/secs
+				it.speedDn = 0.6*it.speedDn + 0.4*float64(down-it.lastDown)/secs
 			}
-			it.lastUp, it.lastDown = up, down
+			if measure {
+				it.lastUp, it.lastDown = up, down
+			}
 			it.rec.Uploaded = it.baseUp + up
 			it.rec.Downloaded = it.baseDown + down
 			v.Down, v.Up = max(it.speedDn, 0), max(it.speedUp, 0)
@@ -1279,8 +1576,11 @@ func (e *Engine) refreshLocked() {
 		}
 		if t != nil && it.ready {
 			e.fillFilesLocked(it, &v)
+			it.lastFiles = v.Files
+		} else if t == nil {
+			it.fillLastFiles(&v)
 		}
-		if v.Size > 0 && it.rec.Downloaded > 0 {
+		if v.Size > 0 {
 			v.Ratio = float64(it.rec.Uploaded) / float64(v.Size)
 		}
 		views = append(views, v)
@@ -1288,23 +1588,47 @@ func (e *Engine) refreshLocked() {
 	e.views = views
 }
 
+// deselected returns the indexes of the files the user left out.
+func (it *item) deselected() map[int]bool {
+	m := map[int]bool{}
+	for _, i := range it.rec.Deselected {
+		m[i] = true
+	}
+	return m
+}
+
+// fillLastFiles shows the last known progress while the client is stopped, for example with the
+// VPN down.
+func (it *item) fillLastFiles(v *TorrentView) {
+	if it.lastFiles == nil {
+		return
+	}
+	v.HasInfo = true
+	v.Files = slices.Clone(it.lastFiles)
+	desel := it.deselected()
+	for i := range v.Files {
+		f := &v.Files[i]
+		if f.Selected = !desel[i]; f.Selected {
+			v.Size += f.Size
+			v.Done += f.Done
+		}
+	}
+}
+
 func (e *Engine) fillFilesLocked(it *item, v *TorrentView) {
 	t := it.t
 	v.HasInfo = true
-	desel := map[int]bool{}
-	for _, i := range it.rec.Deselected {
-		desel[i] = true
-	}
-	allDone := true
+	desel := it.deselected()
+	allDone, selected := true, 0
+	meta := it.metaLocked()
 	for i, f := range t.Files() {
 		fv := FileView{
-			Index: i, Path: displayName(f.DisplayPath()), Size: f.Length(), Done: f.BytesCompleted(), Selected: !desel[i],
+			Index: i, Path: meta[i].path, Size: f.Length(), Done: f.BytesCompleted(), Selected: !desel[i],
 		}
 		fv.Complete = fv.Done >= fv.Size
-		name := filepath.Base(safeRelPathForFile(t, f))
-		fv.Dangerous = isDangerous(name)
-		fv.Media = mediaKind(name)
+		fv.Dangerous, fv.Media = meta[i].dangerous, meta[i].media
 		if fv.Selected {
+			selected++
 			v.Size += fv.Size
 			v.Done += fv.Done
 			if !fv.Complete {
@@ -1312,9 +1636,12 @@ func (e *Engine) fillFilesLocked(it *item, v *TorrentView) {
 			}
 		}
 		if fv.Complete && fv.Size > 0 && !it.marked[i] && !it.verifying {
-			if p, ok := e.filePathLocked(it, i); ok && writeMarkOfTheWeb(p) == nil {
-				it.marked[i] = true
-				setNotContentIndexed(p)
+			if p, ok := e.filePathLocked(it, i); ok {
+				select {
+				case e.markCh <- markJob{it: it, file: i, path: p}:
+					it.marked[i] = true
+				default: // queue full: next tick
+				}
 			}
 		}
 		v.Files = append(v.Files, fv)
@@ -1324,11 +1651,14 @@ func (e *Engine) fillFilesLocked(it *item, v *TorrentView) {
 		v.State = "paused"
 	case it.verifying:
 		v.State = "verifying"
-	case allDone && v.Size > 0:
+	case selected == 0:
+		v.State = "nofiles"
+	case allDone:
 		v.State = e.seedPolicyLocked(it, v.Size)
 	default:
+		it.leaveSeedDone() // for example a file deleted from the disk after seeding ended
 		v.State = "downloading"
-		if v.Down > 1 {
+		if v.Down >= 1024 { // slower than this is a stall, and the estimate means nothing
 			v.ETA = int64(float64(v.Size-v.Done) / v.Down)
 		}
 	}
@@ -1364,7 +1694,27 @@ func safeRelPathForFile(t *torrent.Torrent, f *torrent.File) string {
 	return safeRelPath(t.Info(), &fi)
 }
 
-func (e *Engine) persistLocked(force bool) {
+// metaLocked returns what never changes about the files, computing it the first time.
+func (it *item) metaLocked() []fileMeta {
+	if it.files == nil {
+		it.files = filesMeta(it.t)
+	}
+	return it.files
+}
+
+func filesMeta(t *torrent.Torrent) []fileMeta {
+	dir := torrentDirName(t.Info())
+	out := make([]fileMeta, 0, len(t.Files()))
+	for _, f := range t.Files() {
+		fi := f.FileInfo()
+		rel := safeRelPathIn(dir, &fi)
+		name := filepath.Base(rel)
+		out = append(out, fileMeta{rel: rel, path: displayName(f.DisplayPath()), media: mediaKind(name), dangerous: isDangerous(name)})
+	}
+	return out
+}
+
+func (e *Engine) persistLocked() {
 	e.lastSave = time.Now()
 	if e.settings.Incognito || e.noPersist {
 		return
@@ -1376,7 +1726,6 @@ func (e *Engine) persistLocked(force bool) {
 		}
 	}
 	_ = e.st.saveRecords(recs)
-	_ = force
 }
 
 type Snapshot struct {
@@ -1389,17 +1738,26 @@ type Snapshot struct {
 	Pending  []pendingAdd  `json:"pending"`
 	Incog    bool          `json:"incognito"`
 	// Torrents added in incognito: leaving it removes them from the list.
-	IncogTorrents int    `json:"incognitoTorrents"`
-	Warning       string `json:"warning"`
+	IncogTorrents int `json:"incognitoTorrents"`
+	// InTray is set by the server: the window is hidden, so the interface can slow down.
+	InTray  bool   `json:"inTray"`
+	Warning string `json:"warning"`
 }
 
-func (e *Engine) Snapshot() Snapshot {
+// Snapshot returns the state for the interface, with the files of the torrents in withFiles only:
+// it is asked every second, and a torrent can have 10,000 files.
+func (e *Engine) Snapshot(withFiles ...string) Snapshot {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	// Copies: the result is JSON-encoded after the lock is released (R9).
 	views := make([]TorrentView, len(e.views))
 	for i, v := range e.views {
-		v.Files = slices.Clone(v.Files)
+		v.FileCount = len(v.Files)
+		if slices.Contains(withFiles, v.InfoHash) {
+			v.Files = slices.Clone(v.Files)
+		} else {
+			v.Files = nil
+		}
 		views[i] = v
 	}
 	notices := slices.DeleteFunc([]string{e.settingsNotice, e.recordsNotice, e.warning}, func(s string) bool { return s == "" })
@@ -1438,7 +1796,7 @@ func humanBytes(n int64) string {
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
-// DebugStatus returns the library's status dump (only exposed with SIRTHOR_DEBUG set).
+// DebugStatus returns the library's status dump (only exposed with LOCKSALOT_DEBUG set).
 func (e *Engine) DebugStatus() string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -1457,15 +1815,19 @@ func (e *Engine) PublicIP(ctx context.Context) (string, error) {
 	e.mu.Lock()
 	plan := e.plan
 	vpnRequired := e.settings.VPNAdapter != "" || e.settings.RequireVPN
+	setup := e.setup
 	if e.cl == nil {
 		plan = nil
 	}
-	if ip, ok := e.publicIP, time.Since(e.publicIPAt) < time.Minute; ok && ip != "" && e.publicIPKey == e.netKey {
+	if ip, ok := e.publicIP, time.Since(e.publicIPAt) < time.Minute; ok && ip != "" && plan != nil && e.publicIPVia == plan {
 		e.mu.Unlock()
 		return ip, nil
 	}
-	key := e.netKey
+	via := plan
 	e.mu.Unlock()
+	if setup {
+		return "", errors.New("choose a connection in Settings first")
+	}
 	// With a VPN configured the check only ever leaves through it (R2).
 	if vpnRequired && !plan.bound() {
 		return "", errors.New("VPN not active: the IP check only goes through the VPN")
@@ -1503,7 +1865,7 @@ func (e *Engine) PublicIP(ctx context.Context) (string, error) {
 			continue
 		}
 		e.mu.Lock()
-		e.publicIP, e.publicIPAt, e.publicIPKey = ip.String(), time.Now(), key
+		e.publicIP, e.publicIPAt, e.publicIPVia = ip.String(), time.Now(), via
 		e.mu.Unlock()
 		return ip.String(), nil
 	}

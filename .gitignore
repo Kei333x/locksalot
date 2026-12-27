@@ -3,7 +3,5 @@ build/
 *.torrent
 *.part
 *.lnk
-/Dati/
-/Download/
 /Data/
 /Downloads/

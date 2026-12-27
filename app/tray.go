@@ -118,7 +118,7 @@ var mainWindow struct {
 	endSession     func()
 }
 
-const trayClass = "SirThorTray"
+const trayClass = appName + "Tray"
 
 // subclassMainWindow routes the main window's messages through mainWndProc: the close button can
 // then hide it to the tray, and endSession runs when Windows ends the session. An app built with
@@ -156,7 +156,7 @@ func newTray(main uintptr) (*tray, error) {
 	// A hidden top-level window rather than a message-only one: only top-level windows get the
 	// TaskbarCreated broadcast, and the popup menu needs an owner that can take the foreground.
 	const wsExToolWindow, wsPopup = 0x80, 0x80000000
-	title, _ := windows.UTF16PtrFromString("SirThor")
+	title, _ := windows.UTF16PtrFromString(appName)
 	h, _, err := procCreateWindowExW.Call(wsExToolWindow, uintptr(unsafe.Pointer(cls)), uintptr(unsafe.Pointer(title)),
 		wsPopup, 0, 0, 0, 0, 0, 0, uintptr(t.inst), 0)
 	if h == 0 {
@@ -196,7 +196,7 @@ func (t *tray) add() {
 	d.Flags = nifMessage | nifIcon | nifTip | nifShowTip
 	d.CallbackMessage = wmTray
 	d.Icon = t.icon
-	copy(d.Tip[:len(d.Tip)-1], utf16z("SirThor"))
+	copy(d.Tip[:len(d.Tip)-1], utf16z(appName))
 	if r, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&d))); r == 0 {
 		return
 	}
@@ -255,7 +255,7 @@ func (t *tray) hide() {
 	procShowWindow.Call(t.main, swHide)
 	if !t.hinted {
 		t.hinted = true
-		t.notify("SirThor", "SirThor is still running in the system tray. To quit, choose Exit from the icon's menu.")
+		t.notify(appName, appName+" is still running in the system tray. To quit, choose Exit from the icon's menu.")
 	}
 }
 
@@ -264,8 +264,15 @@ func (t *tray) show() {
 	showMainWindow(t.main)
 }
 
+// windowVisible is false while the window is hidden to the tray. WebView2 is not told about it, so
+// the page cannot find out by itself.
+func windowVisible(hwnd uintptr) bool {
+	v, _, _ := procIsWindowVisible.Call(hwnd)
+	return v != 0
+}
+
 func showMainWindow(hwnd uintptr) {
-	if v, _, _ := procIsWindowVisible.Call(hwnd); v == 0 {
+	if !windowVisible(hwnd) {
 		procShowWindow.Call(hwnd, swShow)
 	}
 	if ic, _, _ := procIsIconic.Call(hwnd); ic != 0 {
@@ -297,7 +304,7 @@ func (t *tray) menu(x, y int16) {
 	}
 	defer procDestroyMenu.Call(m)
 	const mfString, mfSeparator = 0x0, 0x800
-	open, _ := windows.UTF16PtrFromString("Open SirThor")
+	open, _ := windows.UTF16PtrFromString("Open " + appName)
 	exit, _ := windows.UTF16PtrFromString("Exit")
 	procAppendMenuW.Call(m, mfString, idOpen, uintptr(unsafe.Pointer(open)))
 	procAppendMenuW.Call(m, mfSeparator, 0, 0)

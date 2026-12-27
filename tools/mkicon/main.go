@@ -1,12 +1,10 @@
-// Command mkicon renders the SirThor logo (a stylised Mjölnir on a rounded blue square) and
-// writes assets/sirthor.ico, assets/sirthor-<size>.png and app/ui/logo.svg.
+// Command mkicon renders the Locksalot logo (Sir Locksalot, a cockatiel in a knight's helm, on a
+// rounded blue square) and writes assets/locksalot.ico, assets/locksalot-<size>.png and
+// assets/locksalot.svg.
 //
 // Run it from the repository root:
 //
 //	cd tools/mkicon && go run . -root ../..
-//
-// The shapes live in a 256x256 grid whose coordinates are multiples of 16, so the 16x16 icon
-// falls on whole pixels and stays sharp.
 package main
 
 import (
@@ -21,45 +19,126 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
-var (
-	accent = color.NRGBA{0x1c, 0x6f, 0xb8, 0xff}
-	white  = color.NRGBA{0xff, 0xff, 0xff, 0xff}
+const (
+	background = "#17508a"
+	bgRadius   = 48
+	size       = 256
+	smallMax   = 40 // largest icon that uses the simplified drawing
 )
 
 type pt struct{ x, y float64 }
 
-// chamfered returns a rectangle with its corners cut at 45 degrees.
-func chamfered(x0, y0, x1, y1, c float64) []pt {
-	if c == 0 {
-		return []pt{{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}}
+// layer is a shape ready to be sampled.
+type layer struct {
+	polys    [][]pt
+	radius   float64 // half of the stroke width, 0 for a filled shape
+	r, g, b  float64
+	opacity  float64
+	min, max pt // box around the shape: most samples are outside it
+}
+
+// outlines turns a path into polylines: one for each M, with curves split into short segments.
+func outlines(d string) [][]pt {
+	var polys [][]pt
+	var cur []pt
+	args := func(s string) []pt {
+		f := strings.Fields(strings.ReplaceAll(s, ",", " "))
+		pts := make([]pt, len(f)/2)
+		for i := range pts {
+			x, errX := strconv.ParseFloat(f[2*i], 64)
+			y, errY := strconv.ParseFloat(f[2*i+1], 64)
+			if errX != nil || errY != nil {
+				log.Fatalf("bad number in path %q", d)
+			}
+			pts[i] = pt{x, y}
+		}
+		return pts
 	}
-	return []pt{{x0 + c, y0}, {x1 - c, y0}, {x1, y0 + c}, {x1, y1 - c}, {x1 - c, y1}, {x0 + c, y1}, {x0, y1 - c}, {x0, y0 + c}}
+	for len(d) > 0 {
+		cmd := d[0]
+		end := strings.IndexAny(d[1:], "MLCZ") + 1
+		if end == 0 {
+			end = len(d)
+		}
+		p := args(d[1:end])
+		d = d[end:]
+		switch cmd {
+		case 'M':
+			if cur != nil {
+				polys = append(polys, cur)
+			}
+			cur = p
+		case 'L':
+			cur = append(cur, p...)
+		case 'C':
+			a := cur[len(cur)-1]
+			for i := 1; i <= 24; i++ {
+				t := float64(i) / 24
+				u := 1 - t
+				k0, k1, k2, k3 := u*u*u, 3*u*u*t, 3*u*t*t, t*t*t
+				cur = append(cur, pt{k0*a.x + k1*p[0].x + k2*p[1].x + k3*p[2].x, k0*a.y + k1*p[0].y + k2*p[1].y + k3*p[2].y})
+			}
+		case 'Z':
+			cur = append(cur, cur[0])
+		default:
+			log.Fatalf("unsupported path command %q", cmd)
+		}
+	}
+	return append(polys, cur)
 }
 
-const (
-	bgRadius = 48
-	size     = 256
-)
-
-// The hammer, all solid white: a massive head, a short handle and a pommel.
-var hammer = [][]pt{
-	chamfered(32, 32, 224, 128, 16),  // head
-	chamfered(112, 120, 144, 200, 0), // handle (overlaps head and pommel to avoid seams)
-	chamfered(96, 192, 160, 224, 8),  // pommel
+func layers(shapes []shape) []layer {
+	out := make([]layer, len(shapes))
+	for i, s := range shapes {
+		var r, g, b uint8
+		if _, err := fmt.Sscanf(s.color, "#%02x%02x%02x", &r, &g, &b); err != nil {
+			log.Fatalf("bad colour %q", s.color)
+		}
+		l := layer{polys: outlines(s.d), radius: s.width / 2, r: float64(r), g: float64(g), b: float64(b), opacity: s.opacity}
+		l.min, l.max = pt{math.Inf(1), math.Inf(1)}, pt{math.Inf(-1), math.Inf(-1)}
+		for _, poly := range l.polys {
+			for _, p := range poly {
+				l.min = pt{min(l.min.x, p.x-l.radius), min(l.min.y, p.y-l.radius)}
+				l.max = pt{max(l.max.x, p.x+l.radius), max(l.max.y, p.y+l.radius)}
+			}
+		}
+		out[i] = l
+	}
+	return out
 }
 
-func inPolygon(p pt, poly []pt) bool {
+// covers reports whether p is inside the shape (even-odd rule), or within its stroke.
+func (l *layer) covers(p pt) bool {
+	if p.x < l.min.x || p.y < l.min.y || p.x > l.max.x || p.y > l.max.y {
+		return false
+	}
 	in := false
-	for i, j := 0, len(poly)-1; i < len(poly); j, i = i, i+1 {
-		a, b := poly[i], poly[j]
-		if (a.y > p.y) != (b.y > p.y) && p.x < (b.x-a.x)*(p.y-a.y)/(b.y-a.y)+a.x {
-			in = !in
+	for _, poly := range l.polys {
+		for i := 1; i < len(poly); i++ {
+			a, b := poly[i-1], poly[i]
+			if l.radius > 0 {
+				if segmentDistance(p, a, b) <= l.radius {
+					return true
+				}
+			} else if (a.y > p.y) != (b.y > p.y) && p.x < (b.x-a.x)*(p.y-a.y)/(b.y-a.y)+a.x {
+				in = !in
+			}
 		}
 	}
 	return in
+}
+
+func segmentDistance(p, a, b pt) float64 {
+	dx, dy := b.x-a.x, b.y-a.y
+	t := 0.0
+	if n := dx*dx + dy*dy; n > 0 {
+		t = math.Max(0, math.Min(1, ((p.x-a.x)*dx+(p.y-a.y)*dy)/n))
+	}
+	return math.Hypot(p.x-a.x-t*dx, p.y-a.y-t*dy)
 }
 
 func inBackground(p pt) bool {
@@ -71,40 +150,37 @@ func inBackground(p pt) bool {
 	return math.Hypot(p.x-cx, p.y-cy) <= bgRadius
 }
 
-func sample(p pt) color.NRGBA {
-	if !inBackground(p) {
-		return color.NRGBA{}
-	}
-	for _, poly := range hammer {
-		if inPolygon(p, poly) {
-			return white
-		}
-	}
-	return accent
-}
-
-// render draws the logo at n x n pixels, averaging ss x ss samples per pixel in premultiplied space.
+// render draws the logo at n x n pixels, averaging ss x ss samples per pixel.
 func render(n int) *image.NRGBA {
-	ss := 16
+	const ss = 8
+	shapes := knight
+	if n <= smallMax {
+		shapes = knightSmall
+	}
+	all := append(layers([]shape{{"M0 0L256 0L256 256L0 256Z", background, 0, 1}}), layers(shapes)...)
 	img := image.NewNRGBA(image.Rect(0, 0, n, n))
-	scale := float64(size) / float64(n)
+	step := float64(size) / float64(n*ss)
 	for y := range n {
 		for x := range n {
 			var r, g, b, a float64
 			for sy := range ss {
 				for sx := range ss {
-					c := sample(pt{(float64(x) + (float64(sx)+0.5)/float64(ss)) * scale, (float64(y) + (float64(sy)+0.5)/float64(ss)) * scale})
-					fa := float64(c.A) / 255
-					r += float64(c.R) * fa
-					g += float64(c.G) * fa
-					b += float64(c.B) * fa
-					a += fa
+					p := pt{(float64(x*ss+sx) + 0.5) * step, (float64(y*ss+sy) + 0.5) * step}
+					if !inBackground(p) {
+						continue
+					}
+					var cr, cg, cb float64
+					for i := range all {
+						if l := &all[i]; l.covers(p) {
+							cr, cg, cb = cr+(l.r-cr)*l.opacity, cg+(l.g-cg)*l.opacity, cb+(l.b-cb)*l.opacity
+						}
+					}
+					r, g, b, a = r+cr, g+cg, b+cb, a+1
 				}
 			}
-			if a == 0 {
-				continue
+			if a > 0 {
+				img.SetNRGBA(x, y, color.NRGBA{uint8(math.Round(r / a)), uint8(math.Round(g / a)), uint8(math.Round(b / a)), uint8(math.Round(a / (ss * ss) * 255))})
 			}
-			img.SetNRGBA(x, y, color.NRGBA{uint8(math.Round(r / a)), uint8(math.Round(g / a)), uint8(math.Round(b / a)), uint8(math.Round(a / float64(ss*ss) * 255))})
 		}
 	}
 	return img
@@ -167,26 +243,19 @@ func writeICO(path string, sizes []int, imgs map[int]*image.NRGBA) error {
 	return os.WriteFile(path, append(dir.Bytes(), data.Bytes()...), 0o644)
 }
 
-func hex(c color.NRGBA) string { return fmt.Sprintf("#%02x%02x%02x", c.R, c.G, c.B) }
-
-// svg returns the same logo as SVG; index.html inlines a copy of it.
+// svg returns the logo as SVG.
 func svg() string {
-	var paths []string
-	for _, poly := range hammer {
-		var s strings.Builder
-		for i, p := range poly {
-			if i == 0 {
-				s.WriteString("M")
-			} else {
-				s.WriteString("L")
-			}
-			fmt.Fprintf(&s, "%g %g", p.x, p.y)
+	var b strings.Builder
+	fmt.Fprintf(&b, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d"><!-- Copyright (c) 2026 Kei333x. All rights reserved, see BRAND.md. --><clipPath id="tile"><rect width="%d" height="%d" rx="%d"/></clipPath><g clip-path="url(#tile)"><path fill="%s" d="M0 0H%dV%dH0Z"/>`,
+		size, size, size, size, bgRadius, background, size, size)
+	for _, s := range knight {
+		if s.width > 0 {
+			fmt.Fprintf(&b, `<path fill="none" stroke="%s" stroke-width="%g" stroke-linecap="round" stroke-opacity="%g" d="%s"/>`, s.color, s.width, s.opacity, s.d)
+		} else {
+			fmt.Fprintf(&b, `<path fill="%s" fill-opacity="%g" d="%s"/>`, s.color, s.opacity, s.d)
 		}
-		s.WriteString("Z")
-		paths = append(paths, s.String())
 	}
-	return fmt.Sprintf(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d"><rect width="%d" height="%d" rx="%d" fill="%s"/><path fill="%s" d="%s"/></svg>`+"\n",
-		size, size, size, size, bgRadius, hex(accent), hex(white), strings.Join(paths, ""))
+	return strings.ReplaceAll(b.String(), ` fill-opacity="1"`, "") + "</g></svg>\n"
 }
 
 func main() {
@@ -200,15 +269,14 @@ func main() {
 	imgs := map[int]*image.NRGBA{}
 	for _, n := range sizes {
 		imgs[n] = render(n)
-		if err := os.WriteFile(filepath.Join(assets, fmt.Sprintf("sirthor-%d.png", n)), pngBytes(imgs[n]), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(assets, fmt.Sprintf("locksalot-%d.png", n)), pngBytes(imgs[n]), 0o644); err != nil {
 			log.Fatal(err)
 		}
 	}
-	if err := writeICO(filepath.Join(assets, "sirthor.ico"), sizes, imgs); err != nil {
+	if err := writeICO(filepath.Join(assets, "locksalot.ico"), sizes, imgs); err != nil {
 		log.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(*root, "app", "ui", "logo.svg"), []byte(svg()), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(assets, "locksalot.svg"), []byte(svg()), 0o644); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Print(svg())
 }

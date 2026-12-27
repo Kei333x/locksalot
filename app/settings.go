@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 
 // Settings are the user's choices.
 type Settings struct {
+	Unconfirmed   bool   `json:"unconfirmed,omitempty"` // written by the app: the user has not saved any yet
 	DownloadDir   string `json:"downloadDir"`
 	VPNAdapter    string `json:"vpnAdapter"`    // "" = kill-switch off (P-01, P-02 optional)
 	RequireVPN    bool   `json:"requireVpn"`    // P-02: never download without the VPN adapter
@@ -29,9 +31,21 @@ type Settings struct {
 	ListenPort    int    `json:"listenPort"` // 0 = random each start (V-11)
 }
 
-func defaultSettings() Settings {
+// appName names the window, the data folder and the default download folder. legacyName is what
+// the app was called up to version 0.2.1.
+const (
+	appName    = "Locksalot"
+	legacyName = "SirThor"
+)
+
+// userDownloads is the default download folder of the app called name.
+func userDownloads(name string) string {
 	home, _ := os.UserHomeDir()
-	downloads := filepath.Join(home, "Downloads", "SirThor")
+	return filepath.Join(home, "Downloads", name)
+}
+
+func defaultSettings() Settings {
+	downloads := userDownloads(appName)
 	if _, portableDownloads, ok := portableRoot(); ok {
 		downloads = portableDownloads
 	}
@@ -80,25 +94,23 @@ type record struct {
 	Deselected []int     `json:"deselected,omitempty"`
 	Paused     bool      `json:"paused,omitempty"`
 	Screened   bool      `json:"screened,omitempty"` // Explorer-parsed files were deselected once
+	Fresh      bool      `json:"fresh,omitempty"`    // nothing written yet: existing files are not its own
 	Added      time.Time `json:"added"`
 	Uploaded   int64     `json:"uploaded"`
 	Downloaded int64     `json:"downloaded"`
 }
 
-// store keeps settings and torrent records in %LOCALAPPDATA%\SirThor,
+// store keeps settings and torrent records in %LOCALAPPDATA%\Locksalot,
 // or in the Data folder next to the exe in portable mode.
 type store struct {
 	dir string
 	mu  sync.Mutex
+	// savedRecords is torrents.json as last written, so an idle app does not write it again and again.
+	savedRecords []byte
 }
 
-// portableDataDir is the folder that, when present next to SirThor.exe, turns on portable mode.
-// legacyPortableDataDir is its name in versions with an Italian UI: an install that still has it
-// stays portable and keeps its old Download folder, if there is one, as the default.
-const (
-	portableDataDir       = "Data"
-	legacyPortableDataDir = "Dati"
-)
+// portableDataDir is the folder that, when present next to Locksalot.exe, turns on portable mode.
+const portableDataDir = "Data"
 
 // portableRoot returns the data folder and the default download folder when portable mode is on.
 func portableRoot() (data, downloads string, ok bool) {
@@ -109,28 +121,13 @@ func portableRoot() (data, downloads string, ok bool) {
 	return portableLayout(filepath.Dir(exe))
 }
 
-// portableLayout picks the portable folders next to the exe in dir. Data wins over Dati, unless
-// only Dati holds saved settings: starting from an empty Data would silently drop them, the VPN
-// requirement included.
+// portableLayout returns the portable folders next to the exe in dir.
 func portableLayout(dir string) (data, downloads string, ok bool) {
-	downloads = filepath.Join(dir, "Downloads")
-	current := filepath.Join(dir, portableDataDir)
-	legacy := filepath.Join(dir, legacyPortableDataDir)
-	if isDir(current) && !(isDir(legacy) && hasSettings(legacy) && !hasSettings(current)) {
-		return current, downloads, true
-	}
-	if !isDir(legacy) {
+	data = filepath.Join(dir, portableDataDir)
+	if !isDir(data) {
 		return "", "", false
 	}
-	if old := filepath.Join(dir, "Download"); isDir(old) {
-		downloads = old
-	}
-	return legacy, downloads, true
-}
-
-func hasSettings(dataDir string) bool {
-	fi, err := os.Stat(filepath.Join(dataDir, "settings.json"))
-	return err == nil && fi.Mode().IsRegular()
+	return data, filepath.Join(dir, "Downloads"), true
 }
 
 func isDir(p string) bool {
@@ -138,19 +135,111 @@ func isDir(p string) bool {
 	return err == nil && fi.IsDir()
 }
 
-func appDataDir() (string, error) {
+func dataBase() (string, error) {
+	if base := os.Getenv("LOCALAPPDATA"); base != "" {
+		return base, nil
+	}
+	return os.UserConfigDir()
+}
+
+// appDataDir returns the data folder, ready to use. Only the single running instance may call it:
+// it takes over the folder left by SirThor, and moved reports that it did.
+func appDataDir() (dir string, moved bool, err error) {
 	if data, _, ok := portableRoot(); ok {
-		return data, nil
+		return data, false, nil
 	}
-	base := os.Getenv("LOCALAPPDATA")
-	if base == "" {
-		var err error
-		if base, err = os.UserConfigDir(); err != nil {
-			return "", err
+	base, err := dataBase()
+	if err != nil {
+		return "", false, err
+	}
+	dir = filepath.Join(base, appName)
+	old := filepath.Join(base, legacyName)
+	moved, err = adoptLegacyData(old, dir, userDownloads(legacyName))
+	if err != nil {
+		// Something holds the old folder. Starting without it would drop the VPN requirement: keep
+		// using it where it is, and try again at the next start.
+		return old, false, nil
+	}
+	return dir, moved, os.MkdirAll(dir, 0o700)
+}
+
+// runningDataDir is where another running instance keeps instance.json. It changes nothing, and is
+// asked again at every try, because that instance may be taking over the old folder right now.
+func runningDataDir() string {
+	if data, _, ok := portableRoot(); ok {
+		return data
+	}
+	base, err := dataBase()
+	if err != nil {
+		return ""
+	}
+	if dir := filepath.Join(base, appName); isDir(dir) {
+		return dir
+	}
+	return filepath.Join(base, legacyName)
+}
+
+// movedMarker says that the data was already moved out of SirThor's folder.
+const movedMarker = "moved to Locksalot.txt"
+
+// adoptLegacyData moves SirThor's data folder to dir, unless dir is already in use. downloads is
+// the folder SirThor saved to when the user never chose one.
+func adoptLegacyData(old, dir, downloads string) (bool, error) {
+	if !isDir(old) || exists(filepath.Join(old, movedMarker)) {
+		return false, nil
+	}
+	if entries, err := os.ReadDir(dir); err == nil {
+		if len(entries) > 0 {
+			return false, nil
 		}
+		if err := os.Remove(dir); err != nil {
+			return false, err
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return false, err
 	}
-	dir := filepath.Join(base, "SirThor")
-	return dir, os.MkdirAll(dir, 0o700)
+	st := &store{dir: old}
+	if err := st.pinDownloads(downloads); err != nil {
+		return false, err
+	}
+	settings, readErr := os.ReadFile(st.settingsPath())
+	if err := renameWithRetry(old, dir); err != nil {
+		return false, err
+	}
+	// An old SirThor.exe may still be pinned to the taskbar: with an empty folder it would start
+	// without the kill switch. It finds the same settings, and none of the history.
+	if readErr == nil && os.Mkdir(old, 0o700) == nil {
+		// First of all the marker: without it, deleting dir would bring these old settings back.
+		_ = os.WriteFile(filepath.Join(old, movedMarker), []byte("Locksalot, the new name of SirThor, keeps its data in the Locksalot folder next to this one.\r\nThis folder can be deleted if you no longer use SirThor.exe.\r\n"), 0o600)
+		_ = writeSynced(st.settingsPath(), settings)
+	}
+	return true, nil
+}
+
+// pinDownloads saves the default download folder when there are torrents but no settings: with the
+// new default their files would not be found, and would be downloaded again.
+func (st *store) pinDownloads(downloads string) error {
+	if _, err := os.Stat(st.recordsPath()); err != nil {
+		return nil
+	}
+	if _, err := os.Stat(st.settingsPath()); !errors.Is(err, fs.ErrNotExist) || st.corruptSettingsCopy() != "" {
+		return nil
+	}
+	s := defaultSettings()
+	s.DownloadDir, s.Unconfirmed = downloads, true
+	return st.saveSettings(s)
+}
+
+// renameWithRetry tolerates an antivirus or the indexer briefly holding a file in the folder.
+func renameWithRetry(from, to string) error {
+	var err error
+	for i := range 5 {
+		if err = os.Rename(from, to); err == nil {
+			return nil
+		}
+		time.Sleep(time.Duration(50<<i) * time.Millisecond)
+	}
+	return err
 }
 
 func (st *store) settingsPath() string  { return filepath.Join(st.dir, "settings.json") }
@@ -172,7 +261,7 @@ type errCorrupt struct {
 
 func (e *errCorrupt) Error() string {
 	if e.moved != "" {
-		// The JSON error is in English and means nothing to the user: it stays in Unwrap.
+		// The JSON error is technical and means nothing to the user: it stays in Unwrap.
 		return fmt.Sprintf("%s is not valid and was set aside as %s", e.file, filepath.Base(e.moved))
 	}
 	return fmt.Sprintf("cannot read %s: %v", e.file, e.err)
@@ -301,7 +390,20 @@ func (st *store) quarantine(path string, cause error, move bool, replacement []b
 }
 
 func (st *store) saveRecords(r []record) error {
-	return st.writeJSON(st.recordsPath(), r)
+	b, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return err
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if bytes.Equal(b, st.savedRecords) {
+		return nil
+	}
+	if err := replaceFile(st.recordsPath(), b); err != nil {
+		return err
+	}
+	st.savedRecords = b
+	return nil
 }
 
 func (st *store) writeJSON(path string, v any) error {
@@ -311,12 +413,41 @@ func (st *store) writeJSON(path string, v any) error {
 	if err != nil {
 		return err
 	}
+	return replaceFile(path, b)
+}
+
+// writeInstance saves the address and the token of the local server. The temporary file is protected
+// while still empty, and keeps the protection when it takes its final name.
+func (st *store) writeInstance(v instanceInfo) error {
+	tmp := st.instancePath() + ".tmp"
+	if err := os.WriteFile(tmp, nil, 0o600); err != nil {
+		return err
+	}
+	_ = hideFromLowIntegrity(tmp) // not every file system has labels
+	return st.writeJSON(st.instancePath(), v)
+}
+
+// saveTorrent keeps the metainfo of ih. A partial file would make the torrent unreadable for good.
+func (st *store) saveTorrent(ih string, b []byte) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if err := os.MkdirAll(st.metainfoDir(), 0o700); err != nil {
+		return err
+	}
+	return replaceFile(st.torrentFile(ih), b)
+}
+
+func replaceFile(path string, b []byte) error {
 	tmp := path + ".tmp"
 	if err := writeSynced(tmp, b); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // writeSynced flushes the data to disk before the rename, so a power cut cannot leave an empty
@@ -334,10 +465,23 @@ func writeSynced(path string, b []byte) error {
 
 // clearHistory removes everything that reveals what was downloaded, except the files themselves.
 func (st *store) clearHistory() error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.savedRecords = nil
 	var errs []error
 	for _, p := range []string{st.recordsPath(), st.metainfoDir(), st.completionDir()} {
 		if err := os.RemoveAll(p); err != nil {
 			errs = append(errs, err)
+		}
+	}
+	// Copies set aside or left half-written by an earlier start hold the same list.
+	entries, _ := os.ReadDir(st.dir)
+	prefix := filepath.Base(st.recordsPath()) + "."
+	for _, d := range entries {
+		if strings.HasPrefix(strings.ToLower(d.Name()), prefix) {
+			if err := os.Remove(filepath.Join(st.dir, d.Name())); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 	return errors.Join(errs...)

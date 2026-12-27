@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -49,7 +50,7 @@ func TestNewEngineCorruptRecordsKept(t *testing.T) {
 	writeFile(t, st.recordsPath(), `[{"infoHash"`)
 	e := newEngine(st)
 	e.mu.Lock()
-	e.persistLocked(true)
+	e.persistLocked()
 	e.mu.Unlock()
 	if b, _ := os.ReadFile(st.recordsPath() + ".corrupt"); string(b) != `[{"infoHash"` {
 		t.Fatalf("damaged library lost: %q", b)
@@ -69,7 +70,7 @@ func TestNewEngineUnreadableRecordsNotOverwritten(t *testing.T) {
 		t.Fatal("unreadable library would be overwritten")
 	}
 	e.mu.Lock()
-	e.persistLocked(true)
+	e.persistLocked()
 	e.mu.Unlock()
 	if fi, err := os.Stat(st.recordsPath()); err != nil || !fi.IsDir() {
 		t.Error("unreadable library replaced")
@@ -196,6 +197,7 @@ func newIdleEngine(t *testing.T) *Engine {
 	e := newEngine(&store{dir: t.TempDir()})
 	e.settings.DownloadDir = t.TempDir()
 	e.settings.RequireVPN = true
+	e.setup = false // as if the settings had been saved once
 	return e
 }
 
@@ -289,6 +291,7 @@ func TestRemoveWithFilesClearsDeleting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	e.items[ih].rec.Fresh = false // as after its first start
 	writeFile(t, filepath.Join(e.settings.DownloadDir, "t", "a.mkv"), "x")
 	if err := e.Remove(ih, true); err != nil {
 		t.Fatal(err)
@@ -478,4 +481,515 @@ func FuzzParseMagnet(f *testing.F) {
 			t.Fatalf("%q accepted with a zero infohash", in)
 		}
 	})
+}
+
+// newOfflineTorrent adds a one-file torrent with metadata to a client without any network.
+func newOfflineTorrent(t *testing.T, content ...string) (*Engine, *item) {
+	t.Helper()
+	root := t.TempDir()
+	for _, c := range content {
+		writeFile(t, filepath.Join(root, "t", "film.mkv"), c)
+	}
+	cfg := torrent.NewDefaultClientConfig()
+	cfg.DataDir = root
+	cfg.DefaultStorage = storage.NewFileOpts(storage.NewFileClientOpts{
+		ClientBaseDir:   root,
+		FilePathMaker:   func(o storage.FilePathMakerOpts) string { return safeRelPath(o.Info, o.File) },
+		PieceCompletion: storage.NewMapPieceCompletion(),
+		Logger:          slog.New(slog.DiscardHandler),
+	})
+	cfg.Slogger = slog.New(slog.DiscardHandler)
+	cfg.NoDHT, cfg.DisableTCP, cfg.DisableUTP, cfg.DisableTrackers = true, true, true, true
+	cfg.DisableIPv6, cfg.NoDefaultPortForwarding, cfg.DisableWebtorrent = true, true, true
+	cl, err := torrent.NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cl.Close() })
+	tor, err := cl.AddTorrent(&metainfo.MetaInfo{InfoBytes: bencode.MustMarshal(info("t", []string{"film.mkv"}))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ih := tor.InfoHash().HexString()
+	it := &item{rec: record{InfoHash: ih}, t: tor, ready: true, marked: map[int]bool{}}
+	e := &Engine{
+		st: &store{dir: t.TempDir()}, root: root, settings: Settings{Incognito: true, SeedMode: "stop"},
+		items: map[string]*item{ih: it}, order: []string{ih}, verifyNeeded: map[string]bool{},
+	}
+	return e, it
+}
+
+// Resuming a torrent whose seeding is over must not reopen the connections the policy closed.
+func TestResumeKeepsSeedPolicy(t *testing.T) {
+	e, it := newOfflineTorrent(t, "x") // the whole file is there
+	e.mu.Lock()
+	e.seedPolicyLocked(it, 1)
+	e.mu.Unlock()
+	if !it.seedDone {
+		t.Fatal("seed policy not applied")
+	}
+	for _, paused := range []bool{true, false} {
+		if err := e.SetPaused(it.rec.InfoHash, paused); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := it.t.SetMaxEstablishedConns(0); n != 0 {
+		t.Errorf("%d connections allowed after pause and resume, want 0", n)
+	}
+}
+
+// A file that went missing after seeding ended is downloaded again, so it needs connections.
+func TestIncompleteAgainReopensConnections(t *testing.T) {
+	e, it := newOfflineTorrent(t)
+	e.mu.Lock()
+	e.seedPolicyLocked(it, 1)
+	e.refreshLocked()
+	e.mu.Unlock()
+	if it.seedDone {
+		t.Error("still marked as done while a file is incomplete")
+	}
+	if n := it.t.SetMaxEstablishedConns(0); n != defaultMaxConns {
+		t.Errorf("%d connections allowed, want %d", n, defaultMaxConns)
+	}
+}
+
+// Two torrents can hold the same content under the same names: removing one with its files must
+// leave the files of the other.
+func TestRemoveKeepsFilesOfOtherTorrent(t *testing.T) {
+	e := newIdleEngine(t)
+	root := e.settings.DownloadDir
+	encode := func(in *metainfo.Info) []byte {
+		var buf bytes.Buffer
+		if err := (&metainfo.MetaInfo{InfoBytes: bencode.MustMarshal(in)}).Write(&buf); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	first, err := e.AddTorrentFile(encode(info("same", []string{"shared.mkv"}, []string{"only-first.srt"})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A list saved before overlaps were refused can hold both.
+	second := encode(info("same", []string{"Shared.mkv"}))
+	if _, err := e.AddTorrentFile(second); err == nil {
+		t.Fatal("a torrent writing another one's files was accepted")
+	}
+	e.items["legacy"] = &item{mi: second, marked: map[int]bool{}}
+	e.items[first].rec.Fresh = false // as after its first start
+	shared, own := filepath.Join(root, "same", "shared.mkv"), filepath.Join(root, "same", "only-first.srt")
+	writeFile(t, shared, "x")
+	writeFile(t, own, "x")
+	if err := e.Remove(first, true); err != nil {
+		t.Fatal(err)
+	}
+	waitDeleted(t, e, first)
+	if _, err := os.Stat(shared); err != nil {
+		t.Errorf("file of the other torrent deleted: %v", err)
+	}
+	if _, err := os.Stat(own); !os.IsNotExist(err) {
+		t.Errorf("own file still there: %v", err)
+	}
+}
+
+func waitDeleted(t *testing.T, e *Engine, ih string) {
+	t.Helper()
+	for range 500 {
+		e.mu.Lock()
+		busy := e.deleting[ih]
+		e.mu.Unlock()
+		if !busy {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("deletion never finished")
+}
+
+// Removing a torrent also forgets its infohash in the piece database, with the client stopped too.
+func TestRemoveForgetsPieceState(t *testing.T) {
+	e := newIdleEngine(t)
+	ih, err := e.AddTorrentFile(torrentBytes(t, "t"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h metainfo.Hash
+	if err := h.FromHexString(ih); err != nil {
+		t.Fatal(err)
+	}
+	e.items[ih].rec.Fresh = false
+	open := func() storage.PieceCompletion {
+		t.Helper()
+		pc, err := storage.NewBoltPieceCompletion(e.st.completionDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pc
+	}
+	// Download the only piece through the real storage, so that it lands in the database.
+	in := info("t", []string{"a.mkv"}, []string{"b.srt"})
+	pc := open()
+	fs := storage.NewFileOpts(storage.NewFileClientOpts{ClientBaseDir: t.TempDir(), PieceCompletion: pc, Logger: slog.New(slog.DiscardHandler)})
+	ts, err := fs.OpenTorrent(t.Context(), in, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	piece := ts.Piece(in.Piece(0))
+	if _, err := piece.WriteAt([]byte("xx"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := piece.MarkComplete(); err != nil {
+		t.Fatal(err)
+	}
+	ts.Close()
+	fs.Close()
+	key := metainfo.PieceKey{InfoHash: h, Index: 0}
+	pc = open()
+	if c, _ := pc.Get(key); !c.Ok {
+		t.Fatal("the piece never reached the database: the test proves nothing")
+	}
+	pc.Close()
+	if err := e.Remove(ih, false); err != nil {
+		t.Fatal(err)
+	}
+	pc = open()
+	defer pc.Close()
+	if c, _ := pc.Get(key); c.Ok {
+		t.Error("infohash still in the piece database after the removal")
+	}
+}
+
+// Clearing the history also takes the damaged copies of the list, and lets it be saved again.
+func TestClearHistoryRemovesSetAsideLists(t *testing.T) {
+	st := &store{dir: t.TempDir()}
+	writeFile(t, st.recordsPath(), `[{"infoHash"`)
+	writeFile(t, st.recordsPath()+".tmp", "secret")
+	writeFile(t, st.settingsPath()+".corrupt", "kept: it holds the start closed")
+	e := newEngine(st)
+	e.noPersist = true
+	if err := e.ClearHistory(); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{st.recordsPath() + ".corrupt", st.recordsPath() + ".tmp"} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("%s left after clearing the history", filepath.Base(p))
+		}
+	}
+	if _, err := os.Stat(st.settingsPath() + ".corrupt"); err != nil {
+		t.Errorf("settings copy removed: %v", err)
+	}
+	if e.noPersist || strings.Contains(e.Snapshot().Warning, "Torrent list") {
+		t.Error("the list is still not saved after clearing the history")
+	}
+}
+
+// A folder swapped for a junction after the download must not lead the deletion outside.
+func TestDeleteDataStopsAtJunction(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	victim := filepath.Join(outside, "f.bin")
+	writeFile(t, victim, "x")
+	link := filepath.Join(root, "t")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, outside).CombinedOutput(); err != nil {
+		t.Skipf("mklink /J unavailable: %v %s", err, out)
+	}
+	deleteData(root, []string{filepath.Join(link, "f.bin")})
+	if _, err := os.Stat(victim); err != nil {
+		t.Errorf("file outside the download folder deleted: %v", err)
+	}
+}
+
+// The cached address belongs to one connection: with the VPN gone it is not shown any more.
+func TestPublicIPCacheNotReusedWithoutVPN(t *testing.T) {
+	e := newIdleEngine(t)
+	e.publicIP, e.publicIPAt = "203.0.113.7", time.Now()
+	if ip, err := e.PublicIP(t.Context()); err == nil {
+		t.Errorf("cached address %s returned without the VPN", ip)
+	}
+}
+
+// The library skips its blocklist for a peer whose port is not a number: a magnet could make the
+// app contact this computer or the router.
+func TestFilterSpecPeerAddrs(t *testing.T) {
+	const public = "93.184.215.14:6881"
+	tests := []struct {
+		name     string
+		addr     string
+		allowLAN bool
+		want     bool
+	}{
+		{"public", public, false, true},
+		{"loopback with a named port", "127.0.0.1:http", false, false},
+		{"public with a named port", "93.184.215.14:http", false, false},
+		{"loopback name", "localhost:8080", false, false},
+		{"router name", "router.lan:80", true, false},
+		{"short loopback form", "127.1:80", false, false},
+		{"loopback", "127.0.0.1:80", true, false},
+		{"mapped loopback", "[::ffff:127.0.0.1]:80", true, false},
+		{"IPv6", "[2606:4700::1111]:80", false, false},
+		{"LAN", "192.168.1.1:80", false, false},
+		{"LAN allowed", "192.168.1.1:80", true, true},
+		{"no port", "93.184.215.14", false, false},
+		{"port zero", "93.184.215.14:0", false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			spec, err := parseMagnet("magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c&x.pe=" + tt.addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			filterSpec(spec, tt.allowLAN)
+			if got := len(spec.PeerAddrs) == 1; got != tt.want {
+				t.Errorf("kept = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// A file that was there before the torrent belongs to the user: adding is refused, and removing a
+// torrent that never started deletes nothing.
+func TestExistingFilesAreNotTheTorrents(t *testing.T) {
+	e := newIdleEngine(t)
+	mine := filepath.Join(e.settings.DownloadDir, "t", "a.mkv")
+	writeFile(t, mine, "x") // the size the torrent declares
+	if _, err := e.AddTorrentFile(torrentBytes(t, "t")); err == nil {
+		t.Fatal("torrent added over an existing file")
+	}
+	if err := os.Remove(mine); err != nil {
+		t.Fatal(err)
+	}
+	ih, err := e.AddTorrentFile(torrentBytes(t, "t"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, mine, "x")
+	if err := e.Remove(ih, true); err != nil {
+		t.Fatal(err)
+	}
+	waitDeleted(t, e, ih)
+	if _, err := os.Stat(mine); err != nil {
+		t.Errorf("file the torrent never wrote was deleted: %v", err)
+	}
+}
+
+// Only the torrents still to be checked are named at exit: one that cannot finish must not have
+// the whole list checked at every start.
+func TestRunningMarkerNamesWhatIsLeft(t *testing.T) {
+	st := &store{dir: t.TempDir()}
+	const a, b = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	const dead = "cccccccccccccccccccccccccccccccccccccccc"
+	recs := []record{{InfoHash: a}, {InfoHash: b}, {InfoHash: dead, Magnet: "magnet:?xt=urn:btih:" + dead}}
+	if err := st.saveRecords(recs); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, st.runningMarker(), "") // a crash
+	e := newEngine(st)
+	if len(e.verifyNeeded) != 2 || e.verifyNeeded[dead] {
+		t.Fatalf("after a crash: %v", e.verifyNeeded)
+	}
+	delete(e.verifyNeeded, a)
+	e.Close()
+	e = newEngine(st)
+	if len(e.verifyNeeded) != 1 || !e.verifyNeeded[b] {
+		t.Errorf("after a clean exit: %v, want only b", e.verifyNeeded)
+	}
+	delete(e.verifyNeeded, b)
+	e.Close()
+	if _, err := os.Stat(st.runningMarker()); !os.IsNotExist(err) {
+		t.Error("marker left with nothing to check")
+	}
+}
+
+// Entering incognito deletes the saved .torrent files: the ones not read yet must survive in memory.
+func TestEnteringIncognitoKeepsStoppedTorrents(t *testing.T) {
+	e := newIdleEngine(t)
+	ih, err := e.AddTorrentFile(torrentBytes(t, "t"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.items[ih].mi = nil // as after a start without the VPN
+	s := e.Settings()
+	s.Incognito = true
+	if err := e.UpdateSettings(s); err != nil {
+		t.Fatal(err)
+	}
+	if e.items[ih].mi == nil {
+		t.Error("torrent lost on entering incognito")
+	}
+	if _, err := os.Stat(e.st.torrentFile(ih)); !os.IsNotExist(err) {
+		t.Error("saved .torrent left in incognito")
+	}
+}
+
+// A full disk must be visible, not look like a slow download.
+func TestWriteFailedPauses(t *testing.T) {
+	e, it := newOfflineTorrent(t)
+	e.writeFailed(it, it.t, os.ErrPermission)
+	if !it.rec.Paused || !strings.Contains(it.err, "could not be written") {
+		t.Errorf("paused %v, error %q", it.rec.Paused, it.err)
+	}
+}
+
+func TestRunMarkGivesUp(t *testing.T) {
+	e, it := newOfflineTorrent(t)
+	job := markJob{it: it, file: 0, path: filepath.Join(t.TempDir(), "missing")}
+	for i := range maxMarkTries {
+		it.marked[0] = true
+		e.runMark(job)
+		if last := i == maxMarkTries-1; it.marked[0] != last {
+			t.Fatalf("attempt %d: queued again = %v", i+1, !it.marked[0])
+		}
+	}
+}
+
+func TestNoFilesSelectedState(t *testing.T) {
+	e, it := newOfflineTorrent(t)
+	it.rec.Deselected = []int{0}
+	e.mu.Lock()
+	e.refreshLocked()
+	e.mu.Unlock()
+	if s := e.views[0].State; s != "nofiles" {
+		t.Errorf("state %q, want nofiles", s)
+	}
+}
+
+// Windows gives a file the space up to its highest written byte, so only the rest is still needed.
+func TestSpaceCheckCountsAllocatedPart(t *testing.T) {
+	prev := freeSpaceIn
+	t.Cleanup(func() { freeSpaceIn = prev })
+	freeSpaceIn = func(string) (uint64, error) { return 0, nil }
+
+	e, it := newOfflineTorrent(t)
+	ih := it.rec.InfoHash
+	if err := e.SetPaused(ih, false); err != nil {
+		t.Fatal(err)
+	}
+	if !it.rec.Paused || !strings.Contains(it.err, "Not enough disk space") {
+		t.Fatalf("resumed on a full disk: paused %v, %q", it.rec.Paused, it.err)
+	}
+
+	length := it.t.Files()[0].Length()
+	writeFile(t, filepath.Join(e.root, "t", "film.mkv.part"), strings.Repeat("x", int(length)))
+	if err := e.SetPaused(ih, false); err != nil {
+		t.Fatal(err)
+	}
+	if it.rec.Paused || it.err != "" {
+		t.Errorf("paused although its space is already taken: %q", it.err)
+	}
+}
+
+// With the client stopped (VPN down) the list still says what is paused and how far it got.
+func TestViewsWhileStopped(t *testing.T) {
+	e, it := newOfflineTorrent(t, "x")
+	ih := it.rec.InfoHash
+	e.mu.Lock()
+	e.refreshLocked()
+	size := e.views[0].Size
+	it.t = nil
+	e.refreshLocked()
+	e.mu.Unlock()
+	v := e.Snapshot(ih).Torrents[0]
+	if v.State != "stopped" || !v.HasInfo || size == 0 || v.Size != size || v.Done != size || len(v.Files) != 1 {
+		t.Fatalf("stopped view %+v", v)
+	}
+	if err := e.SetPaused(ih, true); err != nil {
+		t.Fatal(err)
+	}
+	if v := e.Snapshot(ih).Torrents[0]; v.State != "paused" {
+		t.Errorf("state %q after a pause, want paused", v.State)
+	}
+	it.rec.Paused, it.err = false, "rejected"
+	e.mu.Lock()
+	e.refreshLocked()
+	e.mu.Unlock()
+	if v := e.Snapshot(ih).Torrents[0]; v.State != "error" {
+		t.Errorf("state %q, want error", v.State)
+	}
+}
+
+func TestFileOfPausedTorrent(t *testing.T) {
+	for _, complete := range []bool{true, false} {
+		var content []string
+		if complete {
+			content = []string{"x"}
+		}
+		e, it := newOfflineTorrent(t, content...)
+		it.rec.Paused = true
+		_, err := e.File(it.rec.InfoHash, 0)
+		if want := !complete; (err != nil) != want {
+			t.Errorf("complete %v: %v", complete, err)
+		}
+	}
+}
+
+// Entering incognito deletes the saved .torrent files; leaving it must bring them back even if the
+// client cannot start, or the torrents could not be read at the next launch.
+func TestLeavingIncognitoSavesTorrentFiles(t *testing.T) {
+	e := newIdleEngine(t)
+	data := bencode.MustMarshal(metainfo.MetaInfo{InfoBytes: bencode.MustMarshal(info("t", []string{"film.mkv"}))})
+	ih, err := e.AddTorrentFile(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := e.Settings()
+	s.RequireVPN, s.VPNAdapter = true, "no such adapter"
+	for _, incognito := range []bool{true, false} {
+		s.Incognito = incognito
+		if err := e.UpdateSettings(s); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(e.st.torrentFile(ih)); (err == nil) == incognito {
+			t.Errorf("incognito %v: .torrent saved %v", incognito, err == nil)
+		}
+	}
+}
+
+// On the first start nothing may leave before the user has chosen how to connect: joining the DHT
+// would already show the real address.
+func TestFirstStartWaitsForSettings(t *testing.T) {
+	prev := currentPlan.Load()
+	t.Cleanup(func() { currentPlan.Store(prev) })
+	e := newEngine(&store{dir: t.TempDir()})
+	t.Cleanup(e.Close)
+	e.mu.Lock()
+	e.startLocked()
+	e.mu.Unlock()
+	if e.Snapshot().State != "setup" || e.cl != nil || currentPlan.Load() != blockedPlan {
+		t.Fatalf("state %q, client %v", e.Snapshot().State, e.cl != nil)
+	}
+	if _, err := e.PublicIP(t.Context()); err == nil {
+		t.Error("public IP asked before a connection was chosen")
+	}
+	// Leaving without saving writes the torrent list: that is not a choice.
+	if _, err := e.AddMagnet("magnet:?xt=urn:btih:" + strings.Repeat("a", 40)); err != nil {
+		t.Fatal(err)
+	}
+	e.Close()
+	e = newEngine(e.st)
+	t.Cleanup(e.Close)
+	if !exists(e.st.recordsPath()) || !e.setup {
+		t.Fatalf("list saved %v, setup %v at the second start", exists(e.st.recordsPath()), e.setup)
+	}
+	s := e.Settings()
+	s.DownloadDir, s.RequireVPN, s.VPNAdapter = t.TempDir(), true, "no such adapter"
+	if err := e.UpdateSettings(s); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.Snapshot().State; got != "vpn-missing" {
+		t.Errorf("state %q after saving, want vpn-missing", got)
+	}
+	again := newEngine(e.st)
+	t.Cleanup(again.Close)
+	if again.setup {
+		t.Error("asked again at the next start")
+	}
+	// Settings written while taking over SirThor's folder are not a choice either.
+	st := &store{dir: t.TempDir()}
+	writeFile(t, st.recordsPath(), "[]")
+	if err := st.pinDownloads(`C:\old downloads`); err != nil {
+		t.Fatal(err)
+	}
+	pinned := newEngine(st)
+	t.Cleanup(pinned.Close)
+	if !pinned.setup || pinned.Settings().DownloadDir != `C:\old downloads` {
+		t.Errorf("setup %v, download folder %s", pinned.setup, pinned.Settings().DownloadDir)
+	}
 }

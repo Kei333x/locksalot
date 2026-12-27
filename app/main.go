@@ -1,4 +1,4 @@
-// SirThor: a minimal, privacy-minded BitTorrent client for Windows, inspired by
+// Locksalot: a minimal, privacy-minded BitTorrent client for Windows, inspired by
 // webtor.io and built on the same engine (github.com/anacrolix/torrent).
 package main
 
@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -76,7 +77,7 @@ var exitProcess = os.Exit
 // allows only a few seconds. The profile goes last; the next start deletes what is left of it.
 // The process then exits by itself: the engine cannot start again, and without instance.json a
 // later launch could not reach it, so staying alive (a shutdown cancelled after this message, or
-// the Restart Manager) would leave a stopped SirThor nobody can raise. Deferred, so a panic in a
+// the Restart Manager) would leave a stopped app nobody can raise. Deferred, so a panic in a
 // step still ends the process.
 func (s *shutdown) endSession() {
 	defer exitProcess(0)
@@ -91,19 +92,13 @@ func main() {
 	// The torrent library pulls in envpprof: with GOPPROF set it serves pprof and expvar on
 	// localhost without any check, and the heap holds the API token and the stream key.
 	if os.Getenv("GOPPROF") != "" {
-		fatal("The GOPPROF environment variable is set: SirThor will not start, because it would give every program " +
-			"on this computer unprotected access to diagnostics. Remove the variable and start SirThor again.")
+		fatal("The GOPPROF environment variable is set: Locksalot will not start, because it would give every program " +
+			"on this computer unprotected access to diagnostics. Remove the variable and start Locksalot again.")
 	}
-	if os.Getenv("SIRTHOR_DEBUG") == "" {
+	if !debugMode() {
 		debug.SetTraceback("none") // V-17: no goroutine dumps with names or addresses
 	}
 	installResolverHook()
-
-	dir, err := appDataDir()
-	if err != nil {
-		fatal("Data folder not available: " + err.Error())
-	}
-	st := &store{dir: dir}
 
 	magnet := ""
 	for _, a := range os.Args[1:] {
@@ -114,11 +109,33 @@ func main() {
 
 	first, mutex := singleInstance()
 	if !first {
-		if mutex, first = handOff(st, magnet, mutex); !first {
+		var refused string
+		if mutex, first, refused = handOff(magnet, mutex); !first {
+			if refused != "" {
+				messageBox(refused)
+			}
 			return
 		}
 	}
 	defer windows.CloseHandle(mutex)
+	// Held for as long as this instance runs: SirThor must not work on the same folder.
+	free, legacyMutex := claimMutex(`Local\` + legacyName + "-" + currentUserSID())
+	if !free {
+		fatal("SirThor, the earlier version of this app, is still running. Choose Exit from its tray icon, then start Locksalot again: it takes over your settings and torrents.")
+	}
+	defer windows.CloseHandle(legacyMutex)
+
+	dir, moved, err := appDataDir()
+	if err != nil {
+		fatal("Data folder not available: " + err.Error())
+	}
+	if moved {
+		adoptMagnetHandler()
+	}
+	st := &store{dir: dir}
+	// Left by a crash: until this instance writes its own, a magnet link would be sent to whatever
+	// program listens on that port now.
+	_ = os.Remove(st.instancePath())
 
 	eng := newEngine(st)
 	exit.eng = eng
@@ -132,7 +149,7 @@ func main() {
 		defer recoverQuiet()
 		_ = srv.Serve()
 	}()
-	if st.writeJSON(st.instancePath(), instanceInfo{Port: srv.port, Token: srv.token}) == nil {
+	if st.writeInstance(instanceInfo{Port: srv.port, Token: srv.token}) == nil {
 		exit.instance = st.instancePath()
 	}
 	if magnet != "" {
@@ -142,23 +159,27 @@ func main() {
 	// V-06: a fresh WebView2 profile per session, deleted on exit, with caches disabled.
 	cleanupWebViewProfiles(dir)
 	exit.profile = filepath.Join(dir, "wv2-"+randomToken(6))
-	// Set here, so nothing inherited from the environment reaches the browser process. Background
-	// networking, component updates and domain reliability reports would all contact Microsoft
-	// or Google without the user asking.
+	// Set here, so nothing inherited from the environment reaches the browser process: other
+	// WEBVIEW2_ variables could move the profile or pick another browser. Background
+	// networking, component updates, SmartScreen, crash and domain reliability reports would all
+	// contact Microsoft or Google without the user asking, and the search for a proxy would query
+	// the local network.
+	clearWebViewEnv()
 	os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-		"--disk-cache-size=1 --media-cache-size=1 --disable-features=AutofillServerCommunication --no-pings "+
-			"--disable-background-networking --disable-component-update --disable-domain-reliability")
+		"--disk-cache-size=1 --media-cache-size=1 --disable-features=AutofillServerCommunication,msSmartScreenProtection --no-pings "+
+			"--disable-background-networking --disable-component-update --disable-domain-reliability "+
+			"--no-proxy-server --disable-breakpad")
 
-	w := webview2.NewWithOptions(webview2.WebViewOptions{
-		Debug:     os.Getenv("SIRTHOR_DEBUG") != "",
+	w := newWebView(webview2.WebViewOptions{
+		Debug:     debugMode(),
 		DataPath:  exit.profile,
 		AutoFocus: true,
 		WindowOptions: webview2.WindowOptions{
-			Title: "SirThor", Width: dpiScaled(1100), Height: dpiScaled(760), Center: true, IconId: iconResourceID,
+			Title: appName, Width: dpiScaled(1100), Height: dpiScaled(760), Center: true, IconId: iconResourceID,
 		},
 	})
 	if w == nil {
-		fatal("Cannot open the window: SirThor needs the Microsoft Edge WebView2 Runtime (already included in Windows 11).")
+		fatal("Cannot open the window: Locksalot needs the Microsoft Edge WebView2 Runtime (already included in Windows 11).")
 	}
 	hwnd := uintptr(w.Window())
 	srv.hwnd.Store(hwnd)
@@ -171,7 +192,7 @@ func main() {
 	}
 
 	// The API token reaches only our own origin; any other page loaded by mistake gets nothing.
-	w.Init(fmt.Sprintf(`(function(){if(location.origin===%q){Object.defineProperty(window,"__WT",{value:%q});}})();`,
+	w.Init(fmt.Sprintf(`(function(){if(location.origin===%q){Object.defineProperty(window,"__LOCKSALOT",{value:%q});}})();`,
 		srv.origin(), srv.token))
 	w.Navigate(srv.origin() + "/")
 	w.Run()
@@ -185,13 +206,39 @@ func main() {
 	exit.removeInstance()
 }
 
+// debugMode turns on the developer tools and GET /api/debug.
+func debugMode() bool { return os.Getenv("LOCKSALOT_DEBUG") != "" }
+
+// newWebView returns nil when the window cannot be created. The library dereferences a nil pointer
+// when the WebView2 runtime fails to start: that must end in an error message too.
+func newWebView(o webview2.WebViewOptions) (w webview2.WebView) {
+	defer func() {
+		if recover() != nil {
+			w = nil
+		}
+	}()
+	return webview2.NewWithOptions(o)
+}
+
+func clearWebViewEnv() {
+	for _, kv := range os.Environ() {
+		if name, _, _ := strings.Cut(kv, "="); strings.HasPrefix(strings.ToUpper(name), "WEBVIEW2_") {
+			os.Unsetenv(name)
+		}
+	}
+}
+
 // handOff passes the magnet link, or a request to show the window, to the running instance. An
 // instance that is starting or closing cannot take it yet: then handOff keeps trying for a while
 // and, if that instance exits meanwhile, returns the new mutex and true to start in its place.
-func handOff(st *store, magnet string, mutex windows.Handle) (windows.Handle, bool) {
+// Otherwise the text says why the request was not accepted, "" if it was.
+func handOff(magnet string, mutex windows.Handle) (windows.Handle, bool, string) {
+	refused := "Locksalot is already running but does not answer. Close it from its tray icon and try again. " +
+		"If another copy of Locksalot is open, from a different folder, use that one."
 	allowAnyForeground()
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
-		if sendToRunningInstance(st, magnet) {
+		if settled, msg := sendToRunningInstance(&store{dir: runningDataDir()}, magnet); settled {
+			refused = msg
 			break
 		}
 		// This handle keeps the mutex alive: close it before looking again.
@@ -199,21 +246,21 @@ func handOff(st *store, magnet string, mutex windows.Handle) (windows.Handle, bo
 		time.Sleep(400 * time.Millisecond)
 		var first bool
 		if first, mutex = singleInstance(); first {
-			return mutex, true
+			return mutex, true, ""
 		}
 	}
 	windows.CloseHandle(mutex)
-	return 0, false
+	return 0, false, refused
 }
 
 // sendToRunningInstance reports whether the running instance gave an answer that settles the
-// request: accepted, or refused as invalid. Anything else (no instance.json yet, a stale one,
+// request: accepted, or refused as invalid with the reason in the text. Anything else (no instance.json yet, a stale one,
 // an instance that is closing) is worth another try.
-func sendToRunningInstance(st *store, magnet string) bool {
+func sendToRunningInstance(st *store, magnet string) (bool, string) {
 	var info instanceInfo
 	b, err := os.ReadFile(st.instancePath())
 	if err != nil || json.Unmarshal(b, &info) != nil || info.Port <= 0 || info.Port > 65535 {
-		return false
+		return false, ""
 	}
 	path, body := "/api/raise", []byte("{}")
 	if magnet != "" {
@@ -222,23 +269,38 @@ func sendToRunningInstance(st *store, magnet string) bool {
 	}
 	req, err := http.NewRequest("POST", fmt.Sprintf("http://127.0.0.1:%d%s", info.Port, path), bytes.NewReader(body))
 	if err != nil {
-		return false
+		return false, ""
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-SirThor-Token", info.Token)
-	c := &http.Client{Timeout: 3 * time.Second}
+	req.Header.Set(tokenHeader, info.Token)
+	c := &http.Client{
+		Timeout:       3 * time.Second,
+		Transport:     &http.Transport{DisableKeepAlives: true}, // no proxy: the token stays on this computer
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	resp, err := c.Do(req)
 	if err != nil {
-		return false
+		return false, ""
 	}
-	resp.Body.Close()
-	return resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusBadRequest
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return true, ""
+	case http.StatusBadRequest:
+		var answer struct{ Error string }
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&answer)
+		return true, "The magnet link was not added: " + answer.Error
+	}
+	return false, ""
 }
 
 func cleanupWebViewProfiles(dir string) {
-	matches, _ := filepath.Glob(filepath.Join(dir, "wv2-*"))
-	for _, m := range matches {
-		_ = os.RemoveAll(m)
+	// ReadDir and not Glob: the folder name may contain glob syntax such as "[".
+	entries, _ := os.ReadDir(dir)
+	for _, d := range entries {
+		if strings.HasPrefix(d.Name(), "wv2-") {
+			_ = os.RemoveAll(filepath.Join(dir, d.Name()))
+		}
 	}
 }
 
@@ -247,8 +309,12 @@ func fatal(msg string) {
 	exit.closeEngine()
 	exit.removeInstance()
 	exit.removeProfile(1)
-	t, _ := windows.UTF16PtrFromString("SirThor")
+	messageBox(msg)
+	os.Exit(1)
+}
+
+func messageBox(msg string) {
+	t, _ := windows.UTF16PtrFromString(appName)
 	m, _ := windows.UTF16PtrFromString(msg)
 	windows.MessageBox(0, m, t, windows.MB_ICONERROR|windows.MB_OK)
-	os.Exit(1)
 }

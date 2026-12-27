@@ -233,10 +233,31 @@ func TestSnapshotIsACopy(t *testing.T) {
 		pending: []pendingAdd{{ID: "a"}, {ID: "b"}},
 		views:   []TorrentView{{InfoHash: "x", Files: []FileView{{Path: "f"}}}},
 	}
-	s := e.Snapshot()
+	s := e.Snapshot("x")
 	e.pending[0].ID = "changed"
 	e.views[0].Files[0].Path = "changed"
 	if s.Pending[0].ID != "a" || s.Torrents[0].Files[0].Path != "f" {
 		t.Fatal("snapshot aliases engine state")
+	}
+}
+
+// The state is asked every second: the files travel only for the torrents open on screen.
+func TestSnapshotSendsOnlyRequestedFiles(t *testing.T) {
+	files := []FileView{{Path: "a"}, {Path: "b"}}
+	e := &Engine{views: []TorrentView{{InfoHash: "x", Files: files}, {InfoHash: "y", Files: files}}}
+	s := e.Snapshot("y", "unknown", "")
+	if n := len(s.Torrents[0].Files); n != 0 {
+		t.Errorf("%d files sent for a closed torrent", n)
+	}
+	if n := len(s.Torrents[1].Files); n != 2 {
+		t.Errorf("%d files sent for an open torrent, want 2", n)
+	}
+	for _, v := range s.Torrents {
+		if v.FileCount != 2 {
+			t.Errorf("%s: file count %d, want 2", v.InfoHash, v.FileCount)
+		}
+	}
+	if len(e.views[0].Files) != 2 {
+		t.Error("the engine lost its files")
 	}
 }

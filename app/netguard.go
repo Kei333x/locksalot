@@ -7,8 +7,11 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -90,6 +93,10 @@ func loadBlocklist(path string) (iplist.Ranger, error) {
 	if path == "" {
 		return nil, nil
 	}
+	// A path on a share would contact that server, with the user's Windows credentials.
+	if vol := filepath.VolumeName(path); len(vol) != 2 || vol[1] != ':' || !filepath.IsAbs(path) {
+		return nil, errors.New("the path must start with a drive letter, for example D:\\blocklist.txt")
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -108,6 +115,7 @@ type adapter struct {
 	DNS     []netip.Addr `json:"-"`
 	Address string       `json:"address"`
 	LikeVPN bool         `json:"likeVpn"`
+	Default bool         `json:"default"` // Windows would use it to reach the Internet
 }
 
 func listAdapters() ([]adapter, error) {
@@ -201,12 +209,79 @@ func findAdapter(name string) (adapter, bool) {
 type netPlan struct {
 	bindIP  netip.Addr // IPv4 of the VPN adapter
 	ifIndex uint32
-	dns     []netip.Addr // DNS servers of the VPN adapter
-	blocked bool         // the VPN is required but not available: nothing may leave
+	blocked bool // the VPN is required but not available: nothing may leave
 	// retired is set when the client using this plan is stopped. Its tracker announces and
 	// pending dials can outlive Close by several seconds, and must not leave through an old
 	// route once the VPN changed or vanished.
 	retired atomic.Bool
+
+	// DNS servers of the VPN adapter. Windows can report them after the address, or change them
+	// later, so checkVPNLocked keeps them up to date.
+	dns     atomic.Pointer[[]netip.Addr]
+	dnsNext atomic.Uint32
+
+	mu    sync.Mutex
+	conns map[*planConn]struct{} // open TCP connections, closed by retire
+}
+
+// planConn is a TCP connection that ends with its plan.
+type planConn struct {
+	net.Conn
+	plan *netPlan
+}
+
+func (c *planConn) Close() error {
+	c.plan.mu.Lock()
+	delete(c.plan.conns, c)
+	c.plan.mu.Unlock()
+	return c.Conn.Close()
+}
+
+// track ties c to the plan. A dial that finishes after the plan was retired is closed at once.
+func (p *netPlan) track(c net.Conn) (net.Conn, error) {
+	pc := &planConn{Conn: c, plan: p}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.retired.Load() {
+		c.Close()
+		return nil, errNoVPN
+	}
+	if p.conns == nil {
+		p.conns = map[*planConn]struct{}{}
+	}
+	p.conns[pc] = struct{}{}
+	return pc, nil
+}
+
+// retire refuses everything from now on and closes the connections still open: the library keeps
+// idle HTTP connections after Close, and an announce under way would finish on the old route.
+func (p *netPlan) retire() {
+	p.mu.Lock()
+	p.retired.Store(true)
+	conns := p.conns
+	p.conns = nil
+	p.mu.Unlock()
+	for c := range conns {
+		c.Conn.Close()
+	}
+}
+
+func (p *netPlan) setDNS(servers []netip.Addr) {
+	if old := p.dns.Load(); old == nil || !slices.Equal(*old, servers) {
+		servers = slices.Clone(servers)
+		p.dns.Store(&servers)
+	}
+}
+
+// dnsServer returns the VPN's DNS server for the next query. They take turns, so that a retry
+// after a timeout does not go to the same dead server.
+func (p *netPlan) dnsServer() (netip.Addr, bool) {
+	servers := p.dns.Load()
+	if servers == nil || len(*servers) == 0 {
+		return netip.Addr{}, false
+	}
+	n := p.dnsNext.Add(1) - 1
+	return (*servers)[n%uint32(len(*servers))], true
 }
 
 // refuses reports whether nothing may leave through this plan any more.
@@ -268,21 +343,22 @@ func (p *netPlan) guardedDial(ctx context.Context, network, addr string) (net.Co
 	if err != nil {
 		return nil, err
 	}
+	ips = slices.DeleteFunc(ips, func(ip netip.Addr) bool { return !isPublicIP(ip) })
 	d := p.dialer()
-	if p.bound() {
-		d.LocalAddr = &net.TCPAddr{IP: p.bindIP.AsSlice()}
-	}
+	maxWait := d.Timeout
 	var lastErr error = errBlocked
-	for _, ip := range ips {
-		if !isPublicIP(ip) {
-			continue
+	for i, ip := range ips {
+		// One address that never answers must not use up the time of the others.
+		if deadline, ok := ctx.Deadline(); ok {
+			share := time.Until(deadline) / time.Duration(len(ips)-i)
+			d.Timeout = min(max(share, 3*time.Second), maxWait)
 		}
 		if p.retired.Load() {
 			return nil, errNoVPN // retired while resolving
 		}
 		c, err := d.DialContext(ctx, "tcp4", net.JoinHostPort(ip.String(), port))
 		if err == nil {
-			return c, nil
+			return p.track(c)
 		}
 		lastErr = err
 	}
@@ -318,9 +394,30 @@ func (p *netPlan) listenPacket(network, addr string) (net.PacketConn, error) {
 	return guardedPacketConn{PacketConn: pc, plan: p}, nil
 }
 
+// listenPeers opens the UDP socket shared by uTP and the DHT. The library only binds it to an
+// address: here it also gets the VPN's interface index, the address filter, and the refusal to
+// send once the plan is retired.
+func (p *netPlan) listenPeers(allowLAN bool) func(network, addr string) (net.PacketConn, error) {
+	return func(network, addr string) (net.PacketConn, error) {
+		if p.refuses() {
+			return nil, errNoVPN
+		}
+		lc := net.ListenConfig{}
+		if p.bound() {
+			lc.Control = p.control
+		}
+		pc, err := lc.ListenPacket(context.Background(), network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return guardedPacketConn{PacketConn: pc, plan: p, allowLAN: allowLAN}, nil
+	}
+}
+
 type guardedPacketConn struct {
 	net.PacketConn
-	plan *netPlan
+	plan     *netPlan
+	allowLAN bool // peers only: trackers never go to the LAN
 }
 
 func (g guardedPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
@@ -332,7 +429,7 @@ func (g guardedPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 		return 0, errBlocked
 	}
 	ip, ok := netip.AddrFromSlice(ua.IP)
-	if !ok || !ip.Unmap().Is4() || !isPublicIP(ip) {
+	if !ok || !ip.Unmap().Is4() || !peerAddrAllowed(ip, g.allowLAN) {
 		return 0, errBlocked
 	}
 	return g.PacketConn.WriteTo(b, addr)
@@ -362,7 +459,16 @@ func (d tcpPeerDialer) Dial(ctx context.Context, addr string) (net.Conn, error) 
 	if _, err := strconv.Atoi(port); err != nil {
 		return nil, err
 	}
-	return d.plan.dialer().DialContext(ctx, "tcp4", addr)
+	c, err := d.plan.dialer().DialContext(ctx, "tcp4", addr)
+	if err != nil {
+		return nil, err
+	}
+	// Not tracked: the client closes its peers itself, and wants the plain *net.TCPConn.
+	if d.plan.retired.Load() {
+		c.Close()
+		return nil, errNoVPN
+	}
+	return c, nil
 }
 
 func (d tcpPeerDialer) DialerNetwork() string { return "tcp4" }
@@ -373,7 +479,7 @@ func installResolverHook() {
 	net.DefaultResolver.PreferGo = true
 	net.DefaultResolver.Dial = func(ctx context.Context, network, address string) (net.Conn, error) {
 		p := currentPlan.Load()
-		if p != nil && p.blocked {
+		if p != nil && p.refuses() {
 			return nil, errNoVPN
 		}
 		if !p.bound() {
@@ -381,8 +487,8 @@ func installResolverHook() {
 			return d.DialContext(ctx, network, address)
 		}
 		target := address
-		if len(p.dns) > 0 {
-			target = net.JoinHostPort(p.dns[0].String(), "53")
+		if dns, ok := p.dnsServer(); ok {
+			target = net.JoinHostPort(dns.String(), "53")
 		}
 		host, _, _ := net.SplitHostPort(target)
 		if ip, err := netip.ParseAddr(host); err != nil || !ip.Unmap().Is4() {

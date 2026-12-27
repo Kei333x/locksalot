@@ -1,14 +1,14 @@
 "use strict";
 // All text from torrents is untrusted: it is only ever inserted with textContent.
 
-const TOKEN = window.__WT || "";
+const TOKEN = window.__LOCKSALOT || "";
 const $ = (id) => document.getElementById(id);
 
 // Settings, clear-history and adding a torrent can wait for the torrent client to restart.
 const SLOW_MS = 60000;
 
 async function api(path, body, timeoutMs = 10000) {
-  const opt = { headers: { "X-SirThor-Token": TOKEN } };
+  const opt = { headers: { "X-Locksalot-Token": TOKEN } };
   if (timeoutMs > 0) opt.signal = AbortSignal.timeout(timeoutMs);
   if (body !== undefined) {
     opt.method = "POST";
@@ -22,7 +22,10 @@ async function api(path, body, timeoutMs = 10000) {
     if (e && (e.name === "TimeoutError" || e.name === "AbortError")) throw new Error("The app is not responding. Try again.");
     throw e;
   }
-  const j = await r.json().catch(() => ({ error: "Invalid response" }));
+  const j = await r.json().catch(() => {
+    if (r.ok) throw new Error("Invalid response from the app.");
+    return {};
+  });
   if (!r.ok) throw new Error(j.error || r.statusText);
   return j;
 }
@@ -32,6 +35,12 @@ function el(tag, cls, text) {
   if (cls) e.className = cls;
   if (text !== undefined) e.textContent = text;
   return e;
+}
+
+function icon(name) {
+  const s = Bird.el("svg", { class: "ic", "aria-hidden": "true" });
+  Bird.el("use", { href: "#i-" + name }, s);
+  return s;
 }
 
 function button(label, cls, onClick) {
@@ -72,7 +81,7 @@ function displayName(t) {
 const STATE_LABEL = {
   metadata: "Fetching metadata…", downloading: "Downloading", paused: "Paused",
   seeding: "Seeding", completed: "Completed", error: "Error", stopped: "Stopped",
-  verifying: "Verifying data…",
+  verifying: "Verifying data…", nofiles: "No files selected",
 };
 
 function announce(msg) {
@@ -81,6 +90,39 @@ function announce(msg) {
   setTimeout(() => { live.textContent = msg; }, 50);
 }
 
+// ---- Sir Locksalot ----
+
+const CHEER = { lift: 3, nod: -9 }, FLINCH = { lift: .3, nod: 9 };
+$("bird").setAttribute("viewBox", `-300 -345 560 ${Bird.PERCH_Y + 339}`);
+$("bird").setAttribute("preserveAspectRatio", "xMidYMax meet");
+const bird = Bird.live($("bird"), { lift: .8, nod: 3 });
+const removeBird = Bird.live($("remove-bird"), { lift: 2, nod: 6 }, true);
+
+// The wire is the VPN: whole while it holds, cut when it is gone.
+function drawWire() {
+  const wire = $("wire"), w = wire.clientWidth, end = $("bird").clientWidth;
+  const cut = $("app").dataset.net === "blocked";
+  wire.replaceChildren();
+  for (const cls of ["cord", "shine"]) {
+    const y = cls === "cord" ? 2 : 1;
+    if (!cut) { Bird.el("path", { class: cls, d: `M-4,${y}H${w + 4}` }, wire); continue; }
+    const a = end + 34, b = a + 92;
+    Bird.el("path", { class: cls, d: `M-4,2H${a - 26}C${a - 4},2 ${a - 2},16 ${a - 8},32` }, wire);
+    Bird.el("path", { class: cls, d: `M${w + 4},2H${b + 26}C${b + 2},2 ${b + 2},18 ${b + 12},30` }, wire);
+  }
+}
+new ResizeObserver(drawWire).observe($("wire"));
+
+// The eyes follow the pointer; a blink now and then, only while the window is visible.
+document.addEventListener("pointermove", (e) => {
+  const r = $("bird").getBoundingClientRect();
+  const to = (v) => Math.max(-1, Math.min(1, v));
+  bird.look(to((e.clientX - r.left - r.width * .55) / 300), to((e.clientY - r.top - r.height * .45) / 260));
+}, { passive: true });
+(function idle() { setTimeout(() => { bird.blink(); idle(); }, 3500 + Math.random() * 4000); })();
+
+let ipShown = false;
+
 // ---- adding torrents ----
 
 function showAddError(msg) {
@@ -88,7 +130,9 @@ function showAddError(msg) {
   p.textContent = msg || "";
   p.hidden = !msg;
   $("magnet").setAttribute("aria-invalid", msg ? "true" : "false");
+  if (msg) bird.react(FLINCH, 420);
 }
+$("magnet").addEventListener("input", () => { if (!$("add-error").hidden) showAddError(""); });
 
 async function addMagnet(v) {
   const btn = $("add-btn");
@@ -97,8 +141,9 @@ async function addMagnet(v) {
     await api("add-magnet", { magnet: v }, SLOW_MS);
     $("magnet").value = "";
     showAddError("");
+    bird.react(CHEER, 800);
     refresh();
-  } catch (e) { showAddError(e.message); } finally { btn.disabled = false; }
+  } catch (e) { showAddError(e.message); $("magnet").focus(); } finally { btn.disabled = false; }
 }
 
 $("add-form").addEventListener("submit", (ev) => {
@@ -114,20 +159,25 @@ function toBase64(buf) {
   return btoa(s);
 }
 
-async function addTorrentFile(file) {
-  if (file.size > 10 * 1024 * 1024) { showAddError("The .torrent file is too large."); return; }
-  try {
-    await api("add-torrent", { data: toBase64(await file.arrayBuffer()) }, SLOW_MS);
-    showAddError("");
-    refresh();
-  } catch (e) { showAddError(e.message); }
+// One at a time, and every failure is reported: a later success must not hide it.
+async function addTorrentFiles(files) {
+  const errors = [];
+  for (const file of files) {
+    try {
+      if (!file.name.toLowerCase().endsWith(".torrent")) throw new Error("only .torrent files can be added.");
+      if (file.size > 10 * 1024 * 1024) throw new Error("the .torrent file is too large.");
+      await api("add-torrent", { data: toBase64(await file.arrayBuffer()) }, SLOW_MS);
+    } catch (e) { errors.push(file.name + ": " + e.message); }
+  }
+  showAddError(errors.join("\n"));
+  refresh();
 }
 
 $("open-torrent").addEventListener("click", () => $("torrent-file").click());
 $("torrent-file").addEventListener("change", (ev) => {
   const f = ev.target.files[0];
   ev.target.value = "";
-  if (f) addTorrentFile(f);
+  if (f) addTorrentFiles([f]);
 });
 
 let dragDepth = 0;
@@ -139,6 +189,7 @@ document.addEventListener("dragenter", (e) => {
   if (!dragHasPayload(e)) return;
   e.preventDefault();
   dragDepth++;
+  if ($("drop").hidden) bird.react(CHEER, 900);
   $("drop").hidden = false;
 });
 document.addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDepth = 0; $("drop").hidden = true; } });
@@ -148,13 +199,9 @@ document.addEventListener("drop", (e) => {
   e.preventDefault();
   dragDepth = 0;
   $("drop").hidden = true;
-  let handled = false;
-  for (const f of e.dataTransfer.files) {
-    if (f.name.toLowerCase().endsWith(".torrent")) { addTorrentFile(f); handled = true; } else if (!handled) showAddError("Only .torrent files");
-  }
-  if (handled) return;
+  if (e.dataTransfer.files.length) { addTorrentFiles(Array.from(e.dataTransfer.files)); return; }
   const text = (e.dataTransfer.getData("text/plain") || e.dataTransfer.getData("text/uri-list") || "").trim();
-  if (text.startsWith("magnet:")) addMagnet(text);
+  if (text.toLowerCase().startsWith("magnet:")) addMagnet(text);
 });
 
 // Links never navigate the window away from the app.
@@ -175,37 +222,55 @@ function sync(c, key, val, apply) {
 
 function buildCard(t) {
   const root = el("article", "card");
-  const head = el("div", "card-head");
-  const name = el("div", "name");
+  const row = el("div", "row-t");
+  const open = el("button", "name");
+  open.type = "button";
+  const name = el("span", "n");
   name.translate = false;
+  const line = el("span", "line");
   const state = el("span", "state");
-  head.append(name, state);
+  const meta = el("span", "meta");
+  line.append(state, meta);
+  open.append(icon("open"), name, line);
+  open.addEventListener("click", () => {
+    if (expanded.has(t.infoHash)) expanded.delete(t.infoHash); else expanded.add(t.infoHash);
+    const c = cards.get(t.infoHash);
+    update(c, c.last);
+    refresh(); // brings the file list, sent only for the open torrents
+  });
+
+  const prog = el("div", "prog");
   const bar = el("div", "bar");
   bar.setAttribute("role", "progressbar");
   bar.setAttribute("aria-valuemin", "0");
   bar.setAttribute("aria-valuemax", "100");
   bar.setAttribute("aria-valuenow", "0");
-  const fill = el("i");
-  bar.append(fill);
-  const meta = el("div", "meta");
-  const spans = {};
-  for (const k of ["done", "down", "up", "peers", "eta", "ratio"]) {
-    spans[k] = el("span");
-    spans[k].hidden = true;
-    meta.append(spans[k]);
+  const vane = feather();
+  bar.append(vane.svg);
+  const pct = el("span", "pct");
+  prog.append(bar, pct);
+
+  const speed = el("div", "speed");
+  const speeds = {};
+  for (const [k, label] of [["down", "Down "], ["up", "Up "]]) {
+    const box = el("span"), val = el("span");
+    box.append(icon(k), el("span", "sr", label), val);
+    box.hidden = true;
+    speeds[k] = { box, val };
+    speed.append(box);
   }
-  const err = el("p", "err");
-  const actions = el("div", "actions-row");
-  const pause = button("Pause", "small", async () => {
+
+  const actions = el("div", "acts");
+  const pause = button("", "icon", async () => {
     const cur = cards.get(t.infoHash).last;
-    try { await api("pause", { infoHash: t.infoHash, paused: cur.state !== "paused" }); refresh(); } catch (e) { alertInline(e.message); }
+    const resume = cur.state === "paused" || cur.state === "error";
+    try {
+      await api("pause", { infoHash: t.infoHash, paused: !resume });
+      bird.react(resume ? CHEER : { lift: .8, blink: .5 }, 600);
+      refresh();
+    } catch (e) { alertInline(e.message); }
   });
-  const filesBtn = button("Files", "small", () => {
-    if (expanded.has(t.infoHash)) expanded.delete(t.infoHash); else expanded.add(t.infoHash);
-    const c = cards.get(t.infoHash);
-    update(c, c.last);
-  });
-  const remove = button("Remove", "small danger", () => {
+  const remove = button("", "icon", () => {
     removeTarget = t.infoHash;
     $("remove-name").textContent = displayName(cards.get(t.infoHash).last);
     $("remove-files").checked = false;
@@ -213,14 +278,39 @@ function buildCard(t) {
     $("remove").showModal();
     $("remove-no").focus();
   });
-  actions.append(pause, filesBtn, remove);
+  remove.append(icon("trash"));
+  actions.append(pause, remove);
+  row.append(open, prog, speed, actions);
+  const err = el("p", "err");
   const files = el("div", "files");
-  root.append(head, bar, meta, err, actions, files);
-  return { root, name, state, fill, bar, spans, err, pause, filesBtn, remove, files, filesSig: "", fileRows: new Map(), last: t, v: {}, prevState: undefined };
+  files.setAttribute("role", "group");
+  root.append(row, err, files);
+  return { root, open, name, state, meta, vane, bar, pct, speeds, err, pause, remove, files, filesSig: "", fileRows: new Map(), last: t, v: {}, prevState: undefined };
 }
 
-function setSpan(c, key, text) {
-  sync(c, "m-" + key, text, (v) => { c.spans[key].textContent = v; c.spans[key].hidden = !v; });
+// Progress is a feather: its barbs take colour from the root to the tip.
+const BARBS = 46;
+const VANE = (() => {
+  let d = "";
+  for (let i = 0; i < BARBS; i++) {
+    const u = i / BARBS, x = Math.round(34 + u * 522), w = 8.4;
+    const env = Math.sin(Math.PI * Math.min(1, u * .86 + .1) ** .8) ** .6;
+    const tip = (x + 30 * env).toFixed(1);
+    d += `M${x},15.2L${tip},${(16 - 11 * env).toFixed(1)}h${w}L${x + w},15.2ZM${x},16.8L${tip},${(16 + 15 * env).toFixed(1)}h${w}L${x + w},16.8Z`;
+  }
+  return d;
+})();
+function feather() {
+  const svg = Bird.el("svg", { viewBox: "0 0 600 32", preserveAspectRatio: "none", "aria-hidden": "true" });
+  Bird.el("path", { class: "off", d: VANE }, svg);
+  const on = Bird.el("path", { class: "on", d: VANE }, svg);
+  Bird.el("path", { class: "shaft", d: "M2,16H582" }, svg);
+  return { svg, on };
+}
+// The cut follows the slant of the barbs. Coordinates of the path's own box: 34 to 594 wide.
+function setFeather(on, pct) {
+  const x = pct >= 100 ? 120 : pct <= 0 ? -10 : pct * .945;
+  on.style.clipPath = `polygon(-10% -10%, ${x + 5}% -10%, ${x}% 48%, ${x + 5}% 110%, -10% 110%)`;
 }
 
 function update(c, t) {
@@ -230,47 +320,52 @@ function update(c, t) {
     c.name.textContent = v;
     c.name.title = v;
     c.bar.setAttribute("aria-label", "Progress of " + v);
+    c.files.setAttribute("aria-label", "Files in " + v);
     c.remove.setAttribute("aria-label", "Remove: " + v);
+    c.remove.title = "Remove";
   });
   sync(c, "state", t.state, (v) => {
     c.state.textContent = STATE_LABEL[v] || v;
-    c.state.className = "state " + v;
+    c.root.dataset.state = v;
   });
   if (c.prevState !== undefined && c.prevState !== t.state) {
-    if (t.state === "error") announce("Error: " + name);
-    else if ((t.state === "seeding" || t.state === "completed") && c.prevState === "downloading") announce("Download complete: " + name);
+    if (t.state === "error") { announce("Error: " + name); bird.react(FLINCH, 700); }
+    else if ((t.state === "seeding" || t.state === "completed") && c.prevState === "downloading") { announce("Download complete: " + name); bird.react(CHEER, 1200); }
   }
   c.prevState = t.state;
 
   const pct = t.size > 0 ? Math.min(100, (t.done / t.size) * 100) : 0;
-  sync(c, "pct", pct.toFixed(1), () => {
-    c.fill.style.transform = "scaleX(" + (pct / 100) + ")";
-    c.bar.setAttribute("aria-valuenow", String(Math.round(pct)));
+  // Rounded down: 100% is shown only when it is.
+  const shown = Math.floor(pct * 10) / 10;
+  sync(c, "pct", t.hasInfo ? shown : -1, (v) => {
+    setFeather(c.vane.on, v);
+    c.bar.setAttribute("aria-valuenow", String(Math.max(0, Math.floor(v))));
+    c.pct.textContent = v < 0 ? "–" : nf.format(v) + "%";
   });
-  sync(c, "done", t.state === "seeding" || t.state === "completed", (v) => c.root.classList.toggle("done", v));
 
-  setSpan(c, "done", t.hasInfo ? fmtBytes(t.done) + " of " + fmtBytes(t.size) + " (" + nf.format(pct) + "%)" : "");
   const live = t.state === "downloading" || t.state === "seeding" || t.state === "metadata";
-  setSpan(c, "down", live ? "↓ " + fmtSpeed(t.down) : "");
-  setSpan(c, "up", live ? "↑ " + fmtSpeed(t.up) : "");
-  setSpan(c, "peers", live ? t.peers + (t.peers === 1 ? " peer (" : " peers (") + t.seeds + (t.seeds === 1 ? " seed)" : " seeds)") : "");
-  setSpan(c, "eta", t.eta ? fmtETA(t.eta) + " left" : "");
-  setSpan(c, "ratio", t.hasInfo ? "ratio " + nfRatio.format(t.ratio) : "");
+  const count = t.fileCount || 0;
+  const bits = [];
+  if (t.hasInfo) bits.push(t.done < t.size ? fmtBytes(t.done) + " of " + fmtBytes(t.size) : fmtBytes(t.size));
+  if (live) bits.push(t.peers + (t.peers === 1 ? " peer (" : " peers (") + t.seeds + (t.seeds === 1 ? " seed)" : " seeds)"));
+  if (t.eta) bits.push(fmtETA(t.eta) + " left");
+  if (t.hasInfo) bits.push("ratio " + nfRatio.format(t.ratio), count + (count === 1 ? " file" : " files"));
+  sync(c, "meta", bits.join(" · "), (v) => { c.meta.textContent = v ? " · " + v : ""; c.open.lastChild.title = v; });
+  for (const k of ["down", "up"]) {
+    sync(c, k, live ? fmtSpeed(t[k]) : "", (v) => { c.speeds[k].val.textContent = v; c.speeds[k].box.hidden = !v; });
+  }
 
   sync(c, "err", t.error || "", (v) => { c.err.textContent = v; c.err.hidden = !v; });
-  const pauseTxt = t.state === "paused" ? "Resume" : "Pause";
-  sync(c, "pause", pauseTxt + "|" + name, () => {
-    c.pause.textContent = pauseTxt;
-    c.pause.setAttribute("aria-label", pauseTxt + ": " + name);
+  const act = t.state === "paused" ? "Resume" : t.state === "error" ? "Retry" : "Pause";
+  sync(c, "pause", act + "|" + name, () => {
+    c.pause.replaceChildren(icon(act === "Pause" ? "pause" : "play"));
+    c.pause.title = act;
+    c.pause.setAttribute("aria-label", act + ": " + name);
   });
-  sync(c, "pauseDis", t.state === "error" && !t.hasInfo, (v) => { c.pause.disabled = v; });
-  sync(c, "filesDis", !t.hasInfo, (v) => { c.filesBtn.disabled = v; });
-  const isOpen = expanded.has(t.infoHash);
-  const filesTxt = isOpen ? "Hide files" : "Files (" + (t.files ? t.files.length : 0) + ")";
-  sync(c, "filesBtn", filesTxt + "|" + name, () => {
-    c.filesBtn.textContent = filesTxt;
-    c.filesBtn.setAttribute("aria-label", filesTxt + ": " + name);
-    c.filesBtn.setAttribute("aria-expanded", String(isOpen));
+  sync(c, "filesDis", !t.hasInfo, (v) => { c.open.disabled = v; });
+  sync(c, "open", expanded.has(t.infoHash), (v) => {
+    c.open.setAttribute("aria-expanded", String(v));
+    c.open.firstChild.classList.toggle("turned", v);
   });
   renderFiles(c, t);
 }
@@ -294,13 +389,13 @@ function buildFileRow(t, f) {
   r.size = el("div", "fsize");
   const act = el("div", "fact");
   if (f.media === "inline" && !f.dangerous) {
-    const g = button("Play", "small", () => play(r.f));
+    const g = button("Play", "small", () => play(r.f, t.infoHash));
     g.setAttribute("aria-label", "Play: " + f.path);
     act.append(g);
   }
   if (f.media && !f.dangerous) {
     const v = button("VLC", "small", async () => {
-      try { await api("vlc", { infoHash: t.infoHash, index: r.f.index }); } catch (e) { alertInline(e.message); }
+      try { await api("vlc", { infoHash: t.infoHash, index: r.f.index }, SLOW_MS); } catch (e) { alertInline(e.message); }
     });
     v.setAttribute("aria-label", "Open with VLC: " + f.path);
     act.append(v);
@@ -316,9 +411,9 @@ function buildFileRow(t, f) {
 }
 
 function renderFiles(c, t) {
-  const open = expanded.has(t.infoHash) && t.files && t.files.length;
-  c.files.hidden = !open;
-  if (!open) return;
+  if (!expanded.has(t.infoHash)) { c.files.hidden = true; return; }
+  if (!t.files || !t.files.length) return; // on its way
+  c.files.hidden = false;
   const sig = t.files.map((f) => f.index).join(",");
   if (sig !== c.filesSig) {
     c.filesSig = sig;
@@ -338,7 +433,13 @@ function renderFiles(c, t) {
   }
 }
 
-function play(f) {
+function play(f, infoHash) {
+  const c = cards.get(infoHash);
+  // The missing part would never come, and the player would wait forever.
+  if (f.done < f.size && c && c.last.state !== "downloading") {
+    alertInline(c.last.state === "paused" ? "This torrent is paused: resume it to play a file that is not complete." : "This file is not complete yet, and the torrent is not downloading.");
+    return;
+  }
   const v = $("video");
   $("player-error").hidden = true;
   $("player-title").textContent = f.path;
@@ -363,7 +464,7 @@ $("player").addEventListener("close", () => {
 function alertInline(msg) {
   const b = $("banner");
   $("banner-text").textContent = msg;
-  b.className = "banner bad";
+  b.className = "notice bad";
   b.setAttribute("role", "alert");
   b.hidden = false;
   clearTimeout(alertInline.t);
@@ -384,6 +485,7 @@ function syncRemoveDialog() {
   yes.textContent = del ? "Remove and delete files" : "Remove";
   yes.classList.toggle("solid", del);
   $("remove-warn").hidden = !del;
+  removeBird.pose(del ? { lift: 3, eye: 1.15 } : { lift: 2, eye: 1 });
 }
 $("remove-files").addEventListener("change", syncRemoveDialog);
 
@@ -391,35 +493,57 @@ $("remove-yes").addEventListener("click", async () => {
   const ih = removeTarget;
   $("remove").close();
   if (!ih) return;
-  try { await api("remove", { infoHash: ih, deleteFiles: $("remove-files").checked }); refresh(); } catch (e) { alertInline(e.message); }
+  try { await api("remove", { infoHash: ih, deleteFiles: $("remove-files").checked }); bird.react({ lift: .4, nod: 8 }, 600); refresh(); } catch (e) { alertInline(e.message); }
 });
 
 // ---- status ----
 
+// The headline is the character's; the line under it always says the state in plain words.
+const NET = {
+  protected: { title: "Visor up, wire holding", pose: { lift: 1.3, helm: 1, visor: 0, nod: 0, eye: 1, tail: 0 } },
+  exposed: { title: "Helm off, in plain sight", tag: "Direct connection", pose: { lift: 3, helm: 0, visor: 0, nod: -5, eye: 1.14, tail: -4 } },
+  blocked: { title: "Visor down, nothing leaves", tag: "Wire cut", pose: { lift: 0, helm: 1, visor: 1, nod: 5, eye: 1, tail: 5 } },
+  setup: { title: "Which way out?", tag: "Not connected", pose: { lift: 2.6, helm: 1, visor: 1, nod: 0, eye: 1, tail: 0 } },
+  error: { title: "Grounded", tag: "Not started", pose: { lift: .5, helm: 1, visor: 0, nod: 12, eye: 1, tail: 5 } },
+  idle: { title: "Waking up…", tag: "", pose: { lift: .8, helm: 1, visor: 0, nod: 3, eye: 1, tail: 0 } },
+  lost: { title: "No answer", tag: "", pose: { lift: 2.6, helm: 1, visor: 0, nod: -4, eye: 1.1, tail: 0 } },
+};
+
+let netText = "";
+// parts: plain text and, in odd positions, the words in bold.
+function setNet(net, parts, tag) {
+  const app = $("app");
+  if (app.dataset.net !== net) {
+    app.dataset.net = net;
+    bird.pose(NET[net].pose);
+    drawWire();
+  }
+  if ($("net-title").textContent !== NET[net].title) $("net-title").textContent = NET[net].title;
+  const text = parts.join("");
+  if (text === netText) return;
+  netText = text;
+  $("net").replaceChildren(...parts.map((p, i) => i % 2 ? el("b", "", p) : document.createTextNode(p)));
+  const label = tag || NET[net].tag || "";
+  $("tag").textContent = label;
+  $("tag").hidden = !label;
+  // The address on screen was asked through a connection that is no longer the same.
+  if (ipShown) hideIP();
+}
+
+let setup = false; // first start: the connection is still to be chosen
 let lastBanner = "";
 let pendingKey = "";
 function renderStatus(s) {
-  const net = $("net");
-  let text, cls;
-  if (s.state === "running" && s.vpnIp) {
-    text = "VPN active · " + s.vpn + " · " + s.vpnIp;
-    cls = "chip good";
-  } else if (s.state === "running") {
-    text = "No VPN: your IP is visible to peers";
-    cls = "chip warn";
-  } else if (s.state === "vpn-missing") {
-    text = "VPN missing: downloads stopped";
-    cls = "chip bad";
-  } else if (s.state === "error") {
-    text = "Error";
-    cls = "chip bad";
-  } else {
-    text = "Stopped";
-    cls = "chip";
-  }
-  if (s.incognito) text += " · incognito";
-  if (net.textContent !== text) net.textContent = text;
-  if (net.className !== cls) net.className = cls;
+  if (s.state === "running" && s.vpnIp) setNet("protected", ["VPN active · ", s.vpn + " · " + s.vpnIp, ". If it drops, everything stops by itself."], s.vpn);
+  else if (s.state === "running") setNet("exposed", ["", "No VPN: your IP is visible to peers", ". To hide it, choose a VPN adapter in Settings."]);
+  else if (s.state === "vpn-missing") setNet("blocked", ["", "VPN missing: downloads stopped", ". They resume by themselves when it is back."]);
+  else if (s.state === "setup") {
+    setNet("setup", ["", "Nothing has left this PC yet", ". Choose a VPN adapter, or none for a direct connection, in Settings and press Save."]);
+    if (!setup) { setup = true; openSettings(); }
+  } else if (s.state === "error") setNet("error", ["", "Error: downloads stopped", ". The reason is in the notice below."]);
+  else setNet("idle", ["Starting…"]);
+  if (s.state !== "setup") setup = false;
+  $("t-incog").hidden = !s.incognito;
 
   const b = $("banner");
   // Both: a stop reason must not hide a warning such as an unreadable torrent list.
@@ -427,7 +551,7 @@ function renderStatus(s) {
   if (msg !== lastBanner && !alertInline.t) {
     const bad = s.message && (s.state === "error" || s.state === "vpn-missing");
     $("banner-text").textContent = msg;
-    b.className = "banner " + (bad ? "bad" : "warn");
+    b.className = "notice " + (bad ? "bad" : "warn");
     b.setAttribute("role", bad ? "alert" : "status");
     b.hidden = !msg;
   }
@@ -436,18 +560,33 @@ function renderStatus(s) {
   const key = s.pending.map((p) => p.id).join("|");
   if (key === pendingKey) return;
   pendingKey = key;
+  if (s.pending.length) {
+    announce("A magnet link wants to add a torrent: confirm or ignore it.");
+    bird.react(CHEER, 900);
+  }
+  const answered = $("pending").contains(document.activeElement);
   $("pending").replaceChildren(...s.pending.map((p) => {
     const box = el("div", "pending");
     const what = el("div", "what");
-    const hash = el("span", "mono", p.hash);
+    const hash = el("bdi", "mono", p.hash);
     hash.translate = false;
     what.append(el("strong", "", "A magnet link wants to add a torrent"), el("br"),
-      el("span", "", (p.name || "(unnamed)") + " "), hash);
-    box.append(what,
-      button("Add", "primary small", async () => { await api("pending", { id: p.id, accept: true }, SLOW_MS).catch((e) => alertInline(e.message)); refresh(); }),
-      button("Ignore", "small", async () => { await api("pending", { id: p.id, accept: false }).catch(() => {}); refresh(); }));
+      el("bdi", "", p.name || "(unnamed)"), document.createTextNode(" "), hash);
+    const answer = async (accept) => {
+      if (box.dataset.sent) return; // a second click would only find it already gone
+      box.dataset.sent = "1";
+      try { await api("pending", { id: p.id, accept }, SLOW_MS); if (accept) bird.react(CHEER, 800); } catch (e) {
+        alertInline(e.message);
+        delete box.dataset.sent;
+      }
+      refresh();
+    };
+    const add = button("Add", "primary small", () => answer(true));
+    const ignore = button("Ignore", "small", () => answer(false));
+    box.append(what, add, ignore);
     return box;
   }));
+  if (answered) ($("pending").querySelector("button") || $("magnet")).focus();
 }
 
 function setEmpty(mode) {
@@ -457,8 +596,8 @@ function setEmpty(mode) {
   if (mode === "loading") { title.textContent = "Loading…"; text.textContent = ""; }
   else if (mode === "error") { title.textContent = "Cannot reach the app"; text.textContent = "No response was received."; }
   else if (mode === "empty") {
-    title.textContent = "No torrents";
-    text.textContent = "Paste a magnet link above, open a .torrent file or drag one into the window.";
+    title.textContent = "Nothing on the wire yet";
+    text.textContent = "Paste a magnet link above, open a .torrent file or drop one anywhere in this window.";
   }
 }
 $("empty-retry").addEventListener("click", () => { setEmpty("loading"); refresh(); });
@@ -474,37 +613,59 @@ function renderList(list) {
     if (root.children[i] !== c.root) root.insertBefore(c.root, root.children[i] || null);
     update(c, t);
   });
-  for (const [ih, c] of cards) if (!seen.has(ih)) { c.root.remove(); cards.delete(ih); expanded.delete(ih); }
+  for (const [ih, c] of cards) {
+    if (seen.has(ih)) continue;
+    // The keyboard goes on from the next torrent, not from the top of the page.
+    const next = c.root.contains(document.activeElement) ? c.root.nextElementSibling || c.root.previousElementSibling : undefined;
+    c.root.remove();
+    cards.delete(ih);
+    expanded.delete(ih);
+    if (next !== undefined) (next ? next.querySelector(".acts button:last-child") : $("magnet")).focus();
+  }
   setEmpty(list.length > 0 ? "hidden" : "empty");
+  const sum = (k) => fmtSpeed(list.reduce((n, t) => n + (t[k] || 0), 0));
+  for (const [id, text] of [["t-down", sum("down")], ["t-up", sum("up")], ["t-count", list.length === 1 ? "1 torrent" : list.length + " torrents"]]) {
+    if ($(id).textContent !== text) $(id).textContent = text;
+  }
 }
 
 let busy = false;
+let again = false; // something changed while an answer was on its way
 let failures = 0;
+let inTray = false;
 let incogTorrents = 0;
 async function refresh() {
-  if (busy) return;
+  if (busy) { again = true; return; }
   busy = true;
   try {
-    const s = await api("state", undefined, 4000);
+    const s = await api("state?files=" + Array.from(expanded).join(","), undefined, 4000);
     loaded = true;
     failures = 0;
     incogTorrents = s.incognitoTorrents || 0;
+    // Hidden to the tray, a video would go on playing with nothing on the screen to stop it.
+    if (s.inTray && !inTray) $("video").pause();
+    inTray = s.inTray;
     renderStatus(s);
     renderList(s.torrents);
   } catch (e) {
     // One slow answer (the client restarting) is not an unreachable app.
     if (++failures < 3) return;
-    $("net").textContent = "App not reachable";
-    $("net").className = "chip bad";
+    setNet("lost", ["", "App not reachable", ". Close it from the tray icon and open it again."]);
     if (!loaded) setEmpty("error");
-  } finally { busy = false; }
+  } finally {
+    busy = false;
+    if (again) { again = false; refresh(); }
+  }
 }
 
 // ---- settings ----
 
 let settings = null;
 
+let opening = false;
 async function openSettings() {
+  if (opening || $("settings").open) return;
+  opening = true;
   showSettingsError("");
   $("s-clear-confirm").hidden = true;
   $("s-incog-confirm").hidden = true;
@@ -534,11 +695,18 @@ async function openSettings() {
     if (s.vpnAdapter && !names.has(s.vpnAdapter)) opts.push(new Option(s.vpnAdapter + " · not found", s.vpnAdapter));
     sel.replaceChildren(...opts);
     sel.value = s.vpnAdapter;
+    // A private mesh network looks like a VPN but does not lead to the Internet.
+    const likely = setup && adapters.find((a) => a.likeVpn && a.up && a.default);
+    if (likely) {
+      // A proposal: nothing changes until the user saves.
+      sel.value = likely.name;
+      $("s-reqvpn").checked = true;
+    }
     $("s-magnet").textContent = s.magnetHandler ? "Stop opening magnet links with this app" : "Open magnet links with this app";
     $("s-magnet-state").textContent = s.magnetHandler ? "On: each link asks for confirmation before it is added." : "";
     $("s-vlc").textContent = s.vlc ? "VLC found: MKV and AVI videos open in VLC." : "VLC not found: for MKV, AVI and similar files, install it from videolan.org.";
     $("settings").showModal();
-  } catch (e) { alertInline(e.message); }
+  } catch (e) { alertInline(e.message); } finally { opening = false; }
 }
 
 $("open-settings").addEventListener("click", openSettings);
@@ -553,17 +721,20 @@ function showSettingsError(msg) {
   const p = $("settings-error");
   p.textContent = msg || "";
   p.hidden = !msg;
-  if (!msg) for (const id of NUM_FIELDS) $(id).setAttribute("aria-invalid", "false");
+  if (msg) p.scrollIntoView({ block: "nearest" });
+  else for (const id of NUM_FIELDS) $(id).setAttribute("aria-invalid", "false");
 }
 
 function validateSettings() {
-  const port = $("s-port");
-  const pv = port.value === "" ? NaN : Number(port.value);
-  port.setCustomValidity(pv !== 0 && pv < 1024 && pv >= 0 ? "Use 0 or a port from 1024 to 65535." : "");
   for (const id of NUM_FIELDS) {
     const i = $(id);
+    const n = i.valueAsNumber;
+    // Own texts: the browser's follow the Windows language, and the interface is in English.
+    i.setCustomValidity("");
+    if (id === "s-port" ? !Number.isInteger(n) || n < 0 || n > 65535 || (n > 0 && n < 1024) : !i.checkValidity()) {
+      i.setCustomValidity(id === "s-port" ? "Use 0 or a port from 1024 to 65535." : "Use a whole number from 0 to 1000000.");
+    }
     if (i.checkValidity()) continue;
-    i.setAttribute("aria-invalid", "true");
     const label = i.labels && i.labels[0] ? i.labels[0].textContent : "Value";
     showSettingsError(label + ": " + i.validationMessage);
     i.setAttribute("aria-invalid", "true");
@@ -637,8 +808,17 @@ $("s-clear-yes").addEventListener("click", async () => {
 let timer = 0;
 async function tick() {
   await refresh();
-  timer = setTimeout(tick, document.hidden ? 8000 : 1000);
+  // The window can become visible while a refresh is running: only one loop goes on.
+  clearTimeout(timer);
+  timer = setTimeout(tick, document.hidden ? 8000 : inTray ? 3000 : 1000);
 }
+// Back from the tray: do not wait for the slow timer.
+for (const ev of ["focus", "pointermove"]) window.addEventListener(ev, () => {
+  if (!inTray) return;
+  inTray = false;
+  clearTimeout(timer);
+  tick();
+}, { passive: true });
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
   clearTimeout(timer);
@@ -648,60 +828,37 @@ tick();
 
 // ---- public IP (eye icon) ----
 
-const SVG_NS = "http://www.w3.org/2000/svg";
-function eyeIcon(open) {
-  const svg = document.createElementNS(SVG_NS, "svg");
-  svg.setAttribute("viewBox", "0 0 24 24");
-  svg.setAttribute("fill", "none");
-  svg.setAttribute("stroke", "currentColor");
-  svg.setAttribute("stroke-width", "2");
-  svg.setAttribute("stroke-linecap", "round");
-  svg.setAttribute("aria-hidden", "true");
-  const paths = open
-    ? ["M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z", "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z"]
-    : ["M3 3l18 18", "M10.6 5.1A10.4 10.4 0 0 1 12 5c6.4 0 10 7 10 7a17.6 17.6 0 0 1-3.2 4.1",
-       "M6.6 6.6C3.8 8.4 2 12 2 12s3.6 7 10 7a9.7 9.7 0 0 0 5.4-1.6", "M9.9 9.9a3 3 0 0 0 4.2 4.2"];
-  for (const d of paths) {
-    const p = document.createElementNS(SVG_NS, "path");
-    p.setAttribute("d", d);
-    svg.append(p);
-  }
-  return svg;
-}
-
-let ipShown = false;
 function setEye() {
   const b = $("eye");
-  const old = b.querySelector("svg");
-  const icon = eyeIcon(!ipShown);
-  if (old) old.replaceWith(icon); else b.prepend(icon);
+  b.replaceChildren(icon(ipShown ? "eye-off" : "eye"));
   b.setAttribute("aria-pressed", String(ipShown));
 }
 setEye();
 
+let ipAsk = 0;
+function hideIP() {
+  ipAsk++; // an answer still on its way is for the old state
+  ipShown = false;
+  $("myip").className = "mono";
+  $("myip").textContent = "hidden";
+  setEye();
+}
+
 $("eye").addEventListener("click", async () => {
   const box = $("myip");
-  if (ipShown) {
-    ipShown = false;
-    box.hidden = true;
-    box.textContent = "";
-    setEye();
-    return;
-  }
+  if (ipShown) { hideIP(); return; }
+  const ask = ++ipAsk;
   ipShown = true;
   setEye();
-  box.hidden = false;
-  box.className = "ip mono";
+  box.className = "mono";
   box.textContent = "Checking…";
   try {
     const r = await api("public-ip", {}, 20000);
-    if (!ipShown) return;
-    const viaVPN = $("net").classList.contains("good");
-    box.textContent = (viaVPN ? "IP seen by peers (VPN): " : "Your visible IP: ") + r.ip;
-    box.className = "ip mono " + (viaVPN ? "good" : "warn");
+    if (ask !== ipAsk) return;
+    box.textContent = r.ip + ($("app").dataset.net === "protected" ? " (VPN)" : " (yours, no VPN)");
   } catch (e) {
-    if (!ipShown) return;
+    if (ask !== ipAsk) return;
     box.textContent = e.message;
-    box.className = "ip bad";
+    box.className = "";
   }
 });

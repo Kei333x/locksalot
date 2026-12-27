@@ -3,76 +3,85 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SirThor</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256'%3E%3Crect width='256' height='256' rx='48' fill='%231c6fb8'/%3E%3Cpath fill='%23ffffff' d='M48 32L208 32L224 48L224 112L208 128L48 128L32 112L32 48ZM112 120L144 120L144 200L112 200ZM104 192L152 192L160 200L160 216L152 224L104 224L96 216L96 200Z'/%3E%3C/svg%3E">
+<title>Locksalot</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2317508a'/%3E%3Cpath fill='%23ffdc55' d='M17 11C13.6 5 9.4 2 3.4 1 5.6 3.6 6.8 5.8 7.6 8 5 7 3 7 .8 7.6 4.6 9.4 7.4 12 9.6 16Z'/%3E%3Ccircle cx='16.6' cy='19.2' r='9.4' fill='%23ffdc55'/%3E%3Ccircle cx='15' cy='22.4' r='3.7' fill='%23f2641c'/%3E%3Ccircle cx='21.4' cy='17.4' r='2.4' fill='%2312181f'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/style.css">
+<script src="/bird.js" defer></script>
 <script src="/app.js" defer></script>
 </head>
 <body>
-<header class="top">
-  <div class="brand">
-    <svg class="logo" viewBox="0 0 256 256" aria-hidden="true" focusable="false"><rect width="256" height="256" rx="48" fill="#1c6fb8"/><path fill="#ffffff" d="M48 32L208 32L224 48L224 112L208 128L48 128L32 112L32 48ZM112 120L144 120L144 200L112 200ZM104 192L152 192L160 200L160 216L152 224L104 224L96 216L96 200Z"/></svg>
-    <h1 translate="no">SirThor</h1>
-  </div>
-  <span id="net" class="chip" role="status">Starting…</span>
-  <span id="myip" class="ip mono" translate="no" aria-live="polite" hidden></span>
-  <button id="eye" class="btn ghost icon" type="button" aria-pressed="false" aria-describedby="eye-note"
-    title="Show your public IP. It is requested from api.ipify.org (or icanhazip.com, if the first does not answer) only when you click, through the VPN if it is active.">
-    <span class="sr">Public IP</span>
-  </button>
-  <span id="eye-note" hidden>Requested from api.ipify.org (or icanhazip.com, if the first does not answer) only when you turn it on, through the VPN if it is active.</span>
-  <button id="open-settings" class="btn ghost" type="button">Settings</button>
-</header>
+<svg class="sr" width="0" height="0" aria-hidden="true" focusable="false"><defs>
+  <symbol id="i-pause" viewBox="0 0 16 16"><path d="M5.2 3v10M10.8 3v10" stroke-width="2.4"/></symbol>
+  <symbol id="i-play" viewBox="0 0 16 16"><path d="M4.5 2.8v10.4l8.4-5.2z" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 16 16"><path d="M2.5 4.5h11M6 4.5V2.8h4v1.7M4 4.5l.7 8.7h6.6l.7-8.7"/></symbol>
+  <symbol id="i-open" viewBox="0 0 16 16"><path d="M6 3.5l4.5 4.5L6 12.5"/></symbol>
+  <symbol id="i-down" viewBox="0 0 16 16"><path d="M8 2.5v10.2M3.6 8.6L8 13l4.4-4.4"/></symbol>
+  <symbol id="i-up" viewBox="0 0 16 16"><path d="M8 13.5V3.3M3.6 7.4L8 3l4.4 4.4"/></symbol>
+  <symbol id="i-mask" viewBox="0 0 16 16"><path d="M1.8 7.6h12.4M4.6 7.6L5.8 3h4.4l1.2 4.6"/><circle cx="5" cy="11.2" r="1.8"/><circle cx="11" cy="11.2" r="1.8"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 16 16"><path d="M1.2 8S3.9 3.4 8 3.4 14.8 8 14.8 8 12.1 12.6 8 12.6 1.2 8 1.2 8z"/><circle cx="8" cy="8" r="2.1"/></symbol>
+  <symbol id="i-eye-off" viewBox="0 0 16 16"><path d="M1.2 8S3.9 3.4 8 3.4 14.8 8 14.8 8 12.1 12.6 8 12.6 1.2 8 1.2 8z"/><circle cx="8" cy="8" r="2.1"/><path d="M2.6 13.4L13.4 2.6"/></symbol>
+</defs></svg>
 
-<main>
-  <form id="add-form" class="add" autocomplete="off">
-    <label for="magnet" class="sr">Magnet link</label>
-    <input id="magnet" name="magnet" type="text" inputmode="url" autocomplete="off" aria-describedby="add-error" aria-invalid="false" placeholder="Paste a magnet link (magnet:?xt=urn:btih:…)" spellcheck="false">
-    <button id="add-btn" class="btn primary" type="submit">Add</button>
-    <button id="open-torrent" class="btn" type="button">Open .torrent</button>
-    <input id="torrent-file" type="file" accept=".torrent,application/x-bittorrent" hidden>
-  </form>
-  <p id="add-error" class="error" role="alert" hidden></p>
+<div id="app" class="app" data-net="idle">
+  <header class="top">
+    <h1 class="brand" translate="no"><svg viewBox="-2 -78 460 82" aria-hidden="true" focusable="false"><path fill="currentColor" d="M3.5 0 14.2 -74.7H31.5L22.7 -13.5L47 -14.1L44.9 0ZM133.3 0.8Q127.2 0.8 122.7 -2.2Q118.1 -5.1 115.6 -10.2Q113.1 -15.2 113.1 -21.6Q113.1 -31.8 117 -39.7Q120.9 -47.7 127.8 -52Q134.7 -56.4 143.4 -56.4Q145.3 -56.4 147.8 -56.1Q150.2 -55.9 152.4 -55.4Q154.7 -54.9 156 -54.3L151.8 -37.6Q150.8 -38.6 149.2 -39.9Q147.6 -41.1 145.7 -42Q143.8 -42.9 142.1 -42.9Q140.6 -42.9 138.9 -41.9Q137.2 -40.8 135.9 -39Q133.8 -36.3 132.3 -32.3Q130.9 -28.4 130.9 -24.3Q130.9 -18.4 132.3 -15.1Q133.8 -11.8 138 -11.8Q140.9 -11.8 144.3 -13.6Q147.7 -15.5 149.5 -17.4L153.8 -9Q152.2 -6.4 149.3 -4.2Q146.4 -2 142.4 -0.6Q138.3 0.8 133.3 0.8ZM160 0 170.8 -79.8H187.8L177 0ZM194.8 0 182.7 -30.8Q186 -32.6 189.2 -36.7Q192.4 -40.8 194.9 -45.8Q197.4 -50.9 198.6 -55.7H215.8Q215.6 -51.9 214.2 -48.2Q212.8 -44.4 210.4 -41Q208 -37.6 205.1 -34.9Q202.1 -32.1 198.9 -30.4L214.7 0ZM235 0.8Q232.2 0.8 228.9 0.3Q225.6 -0.2 222.8 -0.9Q220 -1.7 218.8 -2.6L221.6 -16.3Q222.5 -15.2 225 -14.1Q227.4 -13 230.2 -12.2Q232.9 -11.4 234.6 -11.4Q237.9 -11.4 239.8 -12.2Q241.7 -13.1 241.7 -15.4Q241.7 -17.1 240.5 -18.5Q239.2 -19.9 237 -21.5Q234.7 -23.1 231.5 -25.6Q228 -28.6 226.1 -32Q224.1 -35.4 224.1 -40.2Q224.1 -45.8 227.2 -49.4Q230.3 -53 235.4 -54.7Q240.6 -56.4 246.7 -56.4Q249.1 -56.4 251.8 -56.1Q254.5 -55.9 256.7 -55.4Q258.9 -55 259.7 -54.6L257.8 -40Q256.8 -41.1 254.9 -42.1Q253.1 -43.1 250.8 -43.8Q248.5 -44.4 246.3 -44.4Q243.3 -44.4 241.8 -43.3Q240.2 -42.2 240.2 -40.5Q240.2 -38.7 241.7 -37Q243.2 -35.4 245.2 -34Q247.1 -32.6 248.3 -31.4Q251.4 -29 253.6 -26.8Q255.8 -24.5 257 -22Q258.1 -19.5 258.1 -16.2Q258.1 -10.1 255 -6.3Q251.8 -2.6 246.6 -0.9Q241.3 0.8 235 0.8ZM283.6 0.8Q275 0.8 271.1 -5Q267.2 -10.8 267.2 -20.1Q267.2 -27.8 269.6 -34.4Q272.1 -41 276.6 -46Q281.2 -50.9 287.5 -53.7Q293.8 -56.4 301.5 -56.4Q304.5 -56.4 307.8 -55.8Q311.1 -55.1 313.7 -54.2L322.6 -56.4L314.8 0H299.2L299.7 -12.1Q297.3 -6.7 293.2 -3Q289.1 0.8 283.6 0.8ZM289.7 -10.9Q291.6 -10.9 293.4 -12.9Q295.2 -15 296.9 -18Q298.6 -21 299.8 -24.1Q301.1 -27.3 301.7 -29.6L304 -45.9Q302.7 -46.2 300.3 -46.2Q295.5 -46.2 292.2 -42.6Q288.9 -39 287.1 -33.2Q285.4 -27.4 285.4 -21.1Q285.4 -17.7 285.9 -15.4Q286.4 -13.2 287.3 -12Q288.2 -10.9 289.7 -10.9ZM329.1 0 339.8 -79.8H357.3L346.5 0ZM381 0.8Q374.1 0.8 369.6 -2.3Q365.1 -5.4 362.9 -10.7Q360.7 -16.1 360.7 -22.9Q360.7 -32.1 364.3 -39.7Q367.9 -47.4 374.8 -51.9Q381.8 -56.4 391.7 -56.4Q398.6 -56.4 403.1 -53.4Q407.6 -50.4 409.8 -45Q412 -39.7 412 -32.8Q412 -23.8 408.5 -16Q404.9 -8.3 397.9 -3.8Q390.9 0.8 381 0.8ZM383.3 -9.7Q386.4 -9.7 388.6 -12Q390.8 -14.3 392.1 -18Q393.4 -21.7 393.9 -26Q394.5 -30.4 394.5 -34.4Q394.5 -37.4 394.1 -40Q393.7 -42.7 392.5 -44.4Q391.4 -46 389.1 -46Q386.1 -46 383.9 -43.5Q381.8 -41.1 380.5 -37.2Q379.2 -33.4 378.6 -29Q378 -24.7 378 -20.9Q378 -15.3 379.4 -12.5Q380.7 -9.7 383.3 -9.7ZM432.4 1Q427.1 1 424 -1.8Q420.9 -4.5 420.9 -9.5Q420.9 -10 421 -11.7Q421.2 -13.4 421.4 -15.5Q421.6 -17.6 421.9 -19.4L425.4 -45.1H421.3L423.1 -55.7H428.2L433 -69.1H446.1L444.2 -55.7H455.1L454 -45.1H442.9Q441.8 -36.8 441 -31.3Q440.2 -25.9 439.8 -22.7Q439.3 -19.6 439.1 -17.9Q438.9 -16.2 438.9 -15.5Q438.8 -14.8 438.8 -14.1Q438.8 -12.6 439.5 -11.8Q440.2 -10.9 442.2 -10.9Q443.2 -10.9 444.9 -11.5Q446.4 -12.1 448 -13Q449.6 -13.9 450.7 -14.9L453.4 -6.6Q450.8 -4.6 447.6 -2.9Q444.3 -1.2 440.5 -0.1Q436.8 1 432.4 1Z"/><path class="o" d="M75.3 0.8Q68.4 0.8 63.9 -2.3Q59.4 -5.4 57.2 -10.7Q55 -16.1 55 -22.9Q55 -32.1 58.6 -39.7Q62.2 -47.4 69.1 -51.9Q76.1 -56.4 86 -56.4Q92.9 -56.4 97.4 -53.4Q101.9 -50.4 104.1 -45Q106.3 -39.7 106.3 -32.8Q106.3 -23.8 102.8 -16Q99.2 -8.3 92.2 -3.8Q85.2 0.8 75.3 0.8ZM77.6 -9.7Q80.8 -9.7 82.9 -12Q85.1 -14.3 86.4 -18Q87.7 -21.7 88.2 -26Q88.8 -30.4 88.8 -34.4Q88.8 -37.4 88.4 -40Q88 -42.7 86.8 -44.4Q85.7 -46 83.4 -46Q80.4 -46 78.2 -43.5Q76.1 -41.1 74.8 -37.2Q73.5 -33.4 72.9 -29Q72.3 -24.7 72.3 -20.9Q72.3 -15.3 73.7 -12.5Q75 -9.7 77.6 -9.7Z"/></svg><span class="sr">Locksalot</span></h1>
+    <div class="say" role="status">
+      <h2 id="net-title">Waking up…</h2>
+      <p id="net">Starting…</p>
+    </div>
+    <div class="tools">
+      <button id="open-settings" class="btn" type="button">Settings</button>
+      <div class="ip">
+        <span>Public IP</span>
+        <span id="myip" class="mono" translate="no" aria-live="polite">hidden</span>
+        <button id="eye" class="btn icon" type="button" aria-pressed="false" aria-label="Show public IP" aria-describedby="eye-note"
+          title="Requested from api.ipify.org (or icanhazip.com, if the first does not answer) only when you turn it on, through the VPN if it is active."></button>
+        <span id="eye-note" hidden>Requested from api.ipify.org (or icanhazip.com, if the first does not answer) only when you turn it on, through the VPN if it is active.</span>
+      </div>
+    </div>
+    <form id="add-form" class="add" autocomplete="off">
+      <label for="magnet" class="sr">Magnet link</label>
+      <input id="magnet" name="magnet" type="text" inputmode="url" autocomplete="off" aria-describedby="add-error" aria-invalid="false" placeholder="Paste a magnet link (magnet:?xt=urn:btih:…)" spellcheck="false">
+      <button id="add-btn" class="btn primary" type="submit">Add</button>
+      <button id="open-torrent" class="btn" type="button" title="Windows remembers the files chosen this way, also in incognito mode. Dropping the file on the window leaves no trace.">Open .torrent</button>
+      <input id="torrent-file" type="file" accept=".torrent,application/x-bittorrent" hidden>
+    </form>
+  </header>
+  <svg id="bird" class="bird" aria-hidden="true" focusable="false"></svg>
+  <svg id="wire" class="wire" aria-hidden="true" focusable="false"></svg>
+  <span id="tag" class="tag" aria-hidden="true" translate="no" hidden></span>
 
-  <div id="banner" class="banner" hidden>
-    <span id="banner-text"></span>
-    <button id="banner-close" class="btn small" type="button" aria-label="Close the notice">Close</button>
-  </div>
-  <div id="pending"></div>
+  <aside class="totals" aria-label="Totals">
+    <dl>
+      <div><dt>Down</dt><dd id="t-down">0&nbsp;B/s</dd></div>
+      <div><dt>Up</dt><dd id="t-up">0&nbsp;B/s</dd></div>
+    </dl>
+    <p id="t-count"></p>
+    <p id="t-incog" class="incog" title="Nothing about these torrents is saved: the list is forgotten when the app closes." hidden><svg class="ic" aria-hidden="true"><use href="#i-mask"/></svg>Incognito</p>
+  </aside>
 
-  <section id="list" aria-label="Torrents"></section>
-  <div id="live" class="sr" role="status" aria-live="polite"></div>
-  <div id="empty" class="empty">
-    <p id="empty-title" class="empty-title">Loading…</p>
-    <p id="empty-text"></p>
-    <button id="empty-retry" class="btn" type="button" hidden>Retry</button>
-  </div>
-</main>
+  <main class="body">
+    <p id="add-error" class="notice bad" role="alert" hidden></p>
+    <div id="banner" class="notice" hidden>
+      <span id="banner-text"></span>
+      <button id="banner-close" class="btn small" type="button" aria-label="Close the notice">Close</button>
+    </div>
+    <div id="pending"></div>
+    <section id="list" aria-label="Torrents"></section>
+    <div id="live" class="sr" role="status" aria-live="polite"></div>
+    <div id="empty" class="empty">
+      <h3 id="empty-title">Loading…</h3>
+      <p id="empty-text"></p>
+      <button id="empty-retry" class="btn" type="button" hidden>Retry</button>
+    </div>
+  </main>
+</div>
 
 <div id="drop" class="drop" hidden><p>Drop a .torrent file or a magnet link</p></div>
 
-<dialog id="settings">
+<dialog id="settings" aria-labelledby="settings-title">
   <form id="settings-form" novalidate>
-    <h2>Settings</h2>
-
-    <fieldset>
-      <legend>Downloads</legend>
-      <label for="s-dir">Download folder</label>
-      <div class="row">
-        <input id="s-dir" name="download-dir" type="text" autocomplete="off" readonly>
-        <button id="s-pick" class="btn" type="button">Change…</button>
-      </div>
-      <div class="grid2">
-        <div><label for="s-down">Download limit (KB/s, 0 = none)</label><input id="s-down" name="down-kbps" type="number" inputmode="numeric" autocomplete="off" required min="0" max="1000000" step="1" aria-describedby="settings-error"></div>
-        <div><label for="s-up">Upload limit (KB/s, 0 = none)</label><input id="s-up" name="up-kbps" type="number" inputmode="numeric" autocomplete="off" required min="0" max="1000000" step="1" aria-describedby="settings-error"></div>
-      </div>
-      <label for="s-seed">After downloading</label>
-      <select id="s-seed">
-        <option value="stop">Stop seeding</option>
-        <option value="ratio">Seed until ratio 1.0 (recommended)</option>
-        <option value="forever">Keep seeding</option>
-      </select>
-    </fieldset>
+    <h2 id="settings-title">Settings</h2>
 
     <fieldset>
       <legend>Privacy</legend>
@@ -92,6 +101,25 @@
         <div><label for="s-port">Port (0 = random at every start, otherwise 1024-65535)</label><input id="s-port" name="listen-port" type="number" inputmode="numeric" autocomplete="off" required min="0" max="65535" step="1" aria-describedby="settings-error"></div>
         <div><label for="s-block">IP blocklist (file path, optional)</label><input id="s-block" name="blocklist" type="text" autocomplete="off" spellcheck="false"></div>
       </div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Downloads</legend>
+      <label for="s-dir">Download folder</label>
+      <div class="row">
+        <input id="s-dir" name="download-dir" type="text" autocomplete="off" readonly>
+        <button id="s-pick" class="btn" type="button">Change…</button>
+      </div>
+      <div class="grid2">
+        <div><label for="s-down">Download limit (KB/s, 0 = none)</label><input id="s-down" name="down-kbps" type="number" inputmode="numeric" autocomplete="off" required min="0" max="1000000" step="1" aria-describedby="settings-error"></div>
+        <div><label for="s-up">Upload limit (KB/s, 0 = none)</label><input id="s-up" name="up-kbps" type="number" inputmode="numeric" autocomplete="off" required min="0" max="1000000" step="1" aria-describedby="settings-error"></div>
+      </div>
+      <label for="s-seed">After downloading</label>
+      <select id="s-seed">
+        <option value="stop">Stop seeding</option>
+        <option value="ratio">Seed until ratio 1.0 (recommended)</option>
+        <option value="forever">Keep seeding</option>
+      </select>
     </fieldset>
 
     <fieldset>
@@ -124,9 +152,10 @@
   </form>
 </dialog>
 
-<dialog id="remove">
+<dialog id="remove" aria-labelledby="remove-title">
+  <svg id="remove-bird" viewBox="-190 -300 380 430" aria-hidden="true" focusable="false"></svg>
   <form method="dialog">
-    <h2>Remove the torrent?</h2>
+    <h2 id="remove-title">Remove the torrent?</h2>
     <p id="remove-name" class="mono" translate="no"></p>
     <label class="check"><input id="remove-files" type="checkbox"> Also delete the downloaded files</label>
     <p id="remove-warn" class="error" hidden>This cannot be undone.</p>
@@ -137,7 +166,7 @@
   </form>
 </dialog>
 
-<dialog id="player">
+<dialog id="player" aria-labelledby="player-title">
   <form method="dialog" class="player-head">
     <p id="player-title" class="mono" translate="no"></p>
     <button class="btn" type="submit">Close</button>

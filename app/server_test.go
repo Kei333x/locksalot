@@ -61,7 +61,7 @@ func (ts *testServer) do(t *testing.T, c *http.Client, method, path string, edit
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set("X-SirThor-Token", ts.srv.token)
+	req.Header.Set(tokenHeader, ts.srv.token)
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -99,10 +99,10 @@ func TestGuardRejectsForeignCallers(t *testing.T) {
 			r.Header.Set("Sec-Fetch-Site", "same-origin")
 			r.Header.Set("Origin", ts.srv.origin())
 		}, http.StatusOK},
-		{"no token", func(r *http.Request) { r.Header.Del("X-SirThor-Token") }, http.StatusUnauthorized},
-		{"wrong token", func(r *http.Request) { r.Header.Set("X-SirThor-Token", ts.srv.token+"x") }, http.StatusUnauthorized},
+		{"no token", func(r *http.Request) { r.Header.Del(tokenHeader) }, http.StatusUnauthorized},
+		{"wrong token", func(r *http.Request) { r.Header.Set(tokenHeader, ts.srv.token+"x") }, http.StatusUnauthorized},
 		{"token in a query instead", func(r *http.Request) {
-			r.Header.Del("X-SirThor-Token")
+			r.Header.Del(tokenHeader)
 			r.URL.RawQuery = "token=" + ts.srv.token
 		}, http.StatusUnauthorized},
 	}
@@ -177,7 +177,7 @@ func TestSameUserRefusalClosesConnection(t *testing.T) {
 
 func TestRaiseEndpoint(t *testing.T) {
 	ts := newTestServer(t, "", nil)
-	if got, _ := ts.do(t, nil, http.MethodPost, "/api/raise", func(r *http.Request) { r.Header.Del("X-SirThor-Token") }); got != http.StatusUnauthorized {
+	if got, _ := ts.do(t, nil, http.MethodPost, "/api/raise", func(r *http.Request) { r.Header.Del(tokenHeader) }); got != http.StatusUnauthorized {
 		t.Errorf("without token: status %d", got)
 	}
 	if got, _ := ts.do(t, nil, http.MethodPost, "/api/raise", func(r *http.Request) { r.Header.Set("Origin", "https://evil.example") }); got != http.StatusForbidden {
@@ -258,7 +258,7 @@ func TestStreamSignature(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// Streams carry no token: the signature is the only credential.
-			got, _ := ts.do(t, nil, http.MethodGet, tt.path, func(r *http.Request) { r.Header.Del("X-SirThor-Token") })
+			got, _ := ts.do(t, nil, http.MethodGet, tt.path, func(r *http.Request) { r.Header.Del(tokenHeader) })
 			if got != tt.want {
 				t.Errorf("status %d, want %d", got, tt.want)
 			}

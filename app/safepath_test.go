@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"log/slog"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf8"
 
@@ -23,7 +25,7 @@ func FuzzSanitizeComponent(f *testing.F) {
 		strings.Repeat("x", 175) + ".exe." + strings.Repeat("a", 20),
 		"CON" + strings.Repeat(" ", 200) + "b",
 		strings.Repeat("à", 100) + "." + strings.Repeat("é", 10),
-		"e\u0301\u00ad\u0301", " . . ",
+		"e\u0301\u00ad\u0301", " . . ", "0~~0",
 	} {
 		f.Add(s)
 	}
@@ -198,7 +200,7 @@ func TestValidatingStorageRefusesBeforeCreatingFiles(t *testing.T) {
 }
 
 func TestCheckDownloadRootRejectsNonLocalPaths(t *testing.T) {
-	for _, p := range []string{`\\server\share\SirThor`, `\\?\C:\SirThor`, `\\.\C:\SirThor`, `//server/share/x`, `relative\dir`, ""} {
+	for _, p := range []string{`\\server\share\Locksalot`, `\\?\C:\Locksalot`, `\\.\C:\Locksalot`, `//server/share/x`, `relative\dir`, ""} {
 		if _, err := checkDownloadRoot(p); err == nil {
 			t.Errorf("%q accepted", p)
 		}
@@ -398,6 +400,248 @@ func TestMediaKind(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := mediaKind(tt.name); got != tt.want {
 				t.Errorf("mediaKind(%q) = %q, want %q", tt.name, got, tt.want)
+			}
+		})
+	}
+}
+
+// The storage trusts a file of the right size without hashing it: a torrent added for the first
+// time must not find any of its files there, and is refused before anything is touched.
+func TestFreshTorrentRefusesExistingFiles(t *testing.T) {
+	ih := metainfo.Hash{1}
+	tests := []struct {
+		name, file, content string
+		fresh, wantErr      bool
+	}{
+		{"same size", "a.txt", "x", true, true},
+		{"another size", "a.txt", "longer", true, true},
+		{"unfinished download", "a.txt.part", "x", true, false},
+		{"unrelated file in its folder", "b.txt", "x", true, true},
+		{"known torrent", "a.txt", "x", false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			p := filepath.Join(root, "t", tt.file)
+			writeFile(t, p, tt.content)
+			var fresh sync.Map
+			if tt.fresh {
+				fresh.Store(ih.HexString(), true)
+			}
+			rejected := 0
+			s := validatingStorage{
+				ClientImplCloser: storage.NewFileOpts(storage.NewFileClientOpts{
+					ClientBaseDir: root, FilePathMaker: pathMaker(), PieceCompletion: storage.NewMapPieceCompletion(),
+					Logger: slog.New(slog.DiscardHandler),
+				}),
+				root: root, fresh: &fresh, onReject: func(metainfo.Hash, error) { rejected++ },
+			}
+			defer s.Close()
+			ts, err := s.OpenTorrent(context.Background(), info("t", []string{"a.txt"}), ih)
+			if (err != nil) != tt.wantErr || (rejected == 1) != tt.wantErr {
+				t.Fatalf("OpenTorrent = %v, rejected %d", err, rejected)
+			}
+			if err == nil {
+				ts.Close()
+				if _, still := fresh.Load(ih.HexString()); still {
+					t.Error("still fresh after opening")
+				}
+			}
+			if b, _ := os.ReadFile(p); string(b) != tt.content {
+				t.Errorf("existing file changed to %q", b)
+			}
+		})
+	}
+}
+
+// Whatever makes the storage refuse a torrent, the engine must hear of it: the library would ask
+// peers for the same metadata forever.
+func TestStorageRefusalIsReported(t *testing.T) {
+	root := t.TempDir()
+	rejected := 0
+	s := validatingStorage{
+		ClientImplCloser: storage.NewFileOpts(storage.NewFileClientOpts{
+			ClientBaseDir: root, FilePathMaker: func(storage.FilePathMakerOpts) string { return `..\outside` },
+			PieceCompletion: storage.NewMapPieceCompletion(), Logger: slog.New(slog.DiscardHandler),
+		}),
+		root: root, onReject: func(metainfo.Hash, error) { rejected++ },
+	}
+	defer s.Close()
+	if _, err := s.OpenTorrent(context.Background(), info("t", []string{"a.txt"}), metainfo.Hash{1}); err == nil {
+		t.Fatal("the library accepted a path outside its folder")
+	}
+	if rejected != 1 {
+		t.Errorf("onReject called %d times", rejected)
+	}
+}
+
+func TestValidateInfoPartAndPadding(t *testing.T) {
+	root := t.TempDir()
+	for _, files := range [][][]string{{{"x"}, {"X.part"}}, {{"X.part"}, {"x"}}, {{"x", "a"}, {"x.part"}, {"x"}}, {{"x"}, {"X.PART", "a"}}} {
+		if err := validateInfo(info("t", files...), root); err == nil {
+			t.Errorf("%v accepted: one file would overwrite the other", files)
+		}
+	}
+	in := info("t", []string{"a"}, []string{".pad", "100"}, []string{"b"}, []string{".pad", "100"})
+	in.Files[1].Attr, in.Files[3].Attr = "p", "p"
+	if err := validateInfo(in, root); err != nil {
+		t.Errorf("repeated padding refused: %v", err)
+	}
+}
+
+func TestShellTricksAreDefused(t *testing.T) {
+	const clsid = "{ED7BA470-8E54-465E-825C-99712043E01C}"
+	tests := []struct{ in, want string }{
+		{"Holiday." + clsid, "Holiday._" + clsid[1:]},
+		{clsid, clsid}, // without an extension it is an ordinary name
+		{"a {b}", "a {b}"},
+	}
+	for _, tt := range tests {
+		if got := sanitizeComponent(tt.in); got != tt.want {
+			t.Errorf("sanitizeComponent(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+	in := info("t", []string{"Desktop.ini"}, []string{"film.mkv"})
+	if rel := safeRelPath(in, &in.Files[0]); rel != `t\Desktop.ini.blocked` || !isExplorerParsed(filepath.Base(rel)) || !isDangerous(filepath.Base(rel)) {
+		t.Errorf("Explorer would read %q", rel)
+	}
+	if rel := safeRelPath(in, &in.Files[1]); rel != `t\film.mkv` {
+		t.Errorf("ordinary file renamed to %q", rel)
+	}
+}
+
+// VLC opens a playlist whatever its name is, and contacts the servers in it outside the VPN.
+func TestCheckMedia(t *testing.T) {
+	ts := make([]byte, 400)
+	ts[0], ts[188] = 0x47, 0x47
+	m2ts := make([]byte, 400)
+	m2ts[4], m2ts[196] = 0x47, 0x47
+	id3 := func(rest string) string {
+		return "ID3\x04\x00\x00\x00\x00\x01\x00" + strings.Repeat("\x00", 128) + rest
+	}
+	tests := []struct {
+		name, content string
+		ok            bool
+	}{
+		{"mkv", "\x1a\x45\xdf\xa3 matroska data", true},
+		{"mp4", "\x00\x00\x00\x10ftypisom\x00\x00\x00\x00\x00\x00\x00\x08moov", true},
+		{"avi", "RIFF\x00\x00\x00\x00AVI LIST", true},
+		{"wav", "RIFF\x00\x00\x00\x00WAVEfmt ", true},
+		{"wmv", "\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9", true},
+		{"vob", "\x00\x00\x01\xba\x44\x00", true},
+		{"ts", string(ts), true},
+		{"m2ts", string(m2ts), true},
+		{"mp3", "\xff\xfb\x90\x64 frame data", true},
+		{"mp3 with tag", id3("\xff\xfb\x90\x64 frame data"), true},
+		{"flac", "fLaC\x00\x00\x00\x22", true},
+		{"m3u", "#EXTM3U\nhttp://example.com/a", false},
+		{"m3u with BOM", "\xef\xbb\xbf#EXTM3U\nhttp://example.com/a", false},
+		{"UTF-16 text", "\xff\xfeh\x00t\x00t\x00p\x00", false},
+		{"bare address", "http://example.com/a", false},
+		{"pls", "[playlist]\nFile1=http://example.com/a", false},
+		{"playlist behind a tag", id3("#EXTM3U\nhttp://example.com/a"), false},
+		{"other RIFF", "RIFF\x00\x00\x00\x00RMP3data", false},
+		{"one sync byte", "Ghttp://example.com/a", false},
+		{"empty", "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := checkMedia(strings.NewReader(tt.content)); (err == nil) != tt.ok {
+				t.Errorf("checkMedia = %v, want ok %v", err, tt.ok)
+			}
+		})
+	}
+}
+
+// Windows gives long names short aliases such as "UBUNTU~1.04D": as a torrent name it would be a
+// second way into another torrent's folder. The name itself stays: files saved under it are found.
+func TestShortNameOfAnExistingFolder(t *testing.T) {
+	root, in := t.TempDir(), info("UBUNTU~1.04D", []string{"a.txt"})
+	if got := torrentDirName(in); got != "UBUNTU~1.04D" {
+		t.Errorf("renamed to %q", got)
+	}
+	if err := checkNothingThere(in, root); err != nil {
+		t.Errorf("nothing there, but: %v", err)
+	}
+	writeFile(t, filepath.Join(root, "UBUNTU~1.04D", "a.txt.part"), "x")
+	if err := checkNothingThere(in, root); err == nil {
+		t.Error("shares the folder of another torrent")
+	}
+}
+
+func TestNewTorrentNeedsItsOwnFolder(t *testing.T) {
+	tests := []struct {
+		name   string
+		there  []string
+		wantOK bool
+	}{
+		{"no folder", nil, true},
+		{"unfinished files of the same torrent", []string{`t\a.txt.part`, `t\sub\B.txt.part`}, true},
+		{"a file of somebody else", []string{`t\setup.exe`}, false},
+		{"a file of somebody else, deeper", []string{`t\sub\setup.exe`}, false},
+		{"another folder is not a concern", []string{`other\setup.exe`}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			for _, p := range tt.there {
+				writeFile(t, filepath.Join(root, p), "x")
+			}
+			err := checkNothingThere(info("t", []string{"a.txt"}, []string{"sub", "b.txt"}), root)
+			if (err == nil) != tt.wantOK {
+				t.Errorf("%v", err)
+			}
+		})
+	}
+}
+
+// A torrent could plant a DLL, or portable-mode settings, next to the program.
+func TestDownloadRootIsNotTheProgramFolder(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := checkDownloadRoot(filepath.Dir(exe)); err == nil {
+		t.Error("the program's own folder was accepted")
+	}
+	if _, err := checkDownloadRoot(filepath.Join(filepath.Dir(exe), "Downloads")); err != nil {
+		t.Errorf("a folder next to the program, as in portable mode: %v", err)
+	}
+}
+
+func TestCheckMediaMP4(t *testing.T) {
+	box := func(kind string, body ...string) string {
+		b := strings.Join(body, "")
+		return string(binary.BigEndian.AppendUint32(nil, uint32(8+len(b)))) + kind + b
+	}
+	big := func(kind, b string) string {
+		return "\x00\x00\x00\x01" + kind + string(binary.BigEndian.AppendUint64(nil, uint64(16+len(b)))) + b
+	}
+	ftyp, mvhd := box("ftyp", "isom\x00\x00\x02\x00"), box("mvhd", strings.Repeat("\x00", 100))
+	tests := []struct {
+		name, content string
+		wantOK        bool
+	}{
+		{"index first", ftyp + box("moov", mvhd) + box("mdat", "x"), true},
+		{"index last", ftyp + box("mdat", strings.Repeat("x", 500)) + box("moov", mvhd), true},
+		{"64-bit data size", ftyp + big("mdat", "xxxx") + box("moov", mvhd), true},
+		{"reference movie", ftyp + box("moov", box("rmra", box("rmda", box("rdrf", "url http://192.0.2.1/x")))), false},
+		{"reference movie at the end", ftyp + box("mdat", "x") + box("moov", mvhd, box("rmra")), false},
+		{"reference movie behind a size that looks like MPEG", "\x00\x00\x01\xb8udta" + strings.Repeat("\x00", 0x1b0) + box("moov", box("rmra")), false},
+		{"reference movie under the fallback name", box("foov", box("rmra")), false},
+		{"fallback name before the index", box("foov", mvhd) + box("moov", box("rmra")), false},
+		{"starts with user data", box("udta", "x") + box("moov", mvhd), true},
+		{"other bytes after the index", ftyp + box("moov", mvhd) + box("mdat", "x") + "\xff\xff\xff\xffjunkjunk", true},
+		{"many fragments", ftyp + box("moov", mvhd) + strings.Repeat(box("moof", "x")+box("mdat", "x"), 6000), true},
+		{"compressed index", ftyp + box("moov", box("cmov", "x")), false},
+		{"no index", ftyp + box("mdat", "x"), false},
+		{"size beyond the end", ftyp + "\x00\xff\xff\xffmoov", false},
+		{"size smaller than its header", ftyp + "\x00\x00\x00\x04moov", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := checkMedia(strings.NewReader(tt.content)); (err == nil) != tt.wantOK {
+				t.Errorf("%v", err)
 			}
 		})
 	}
