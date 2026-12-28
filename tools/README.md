@@ -20,7 +20,7 @@ go run . -root ..\..
 
 The bird in the window is drawn by `app/ui/bird.js`, and the `data:` favicon is in
 `app/ui/index.html`: change them by hand if the character changes. The only static files the server
-serves are `/`, `/app.js`, `/bird.js` and `/style.css`.
+serves are `/`, `/app.js`, `/bird.js`, `/it.js` and `/style.css`.
 
 ## Windows resources (`winres`)
 
