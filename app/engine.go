@@ -197,6 +197,7 @@ func newEngine(st *store) *Engine {
 	if serr != nil {
 		e.settingsNotice = "Settings could not be read (" + serr.Error() + "): to be safe, downloads run only through the VPN. Check the settings and save them."
 	}
+	setLanguage(s.Language)
 	// Nothing saved yet: the user has not chosen how to connect.
 	e.setup = serr == nil && (s.Unconfirmed || !exists(st.settingsPath()))
 	e.applyLimits()
@@ -1242,6 +1243,7 @@ func (e *Engine) UpdateSettings(s Settings) error {
 		return err
 	}
 	e.setup = false
+	setLanguage(s.Language)
 	if blocklist != nil {
 		e.blocklistPath, e.blocklist = s.BlocklistFile, blocklist
 	}
@@ -1457,7 +1459,7 @@ func networkWarning(plan *netPlan, running bool) string {
 			}
 		}
 	}
-	return strings.Join(w, " ")
+	return strings.Join(w, "\n")
 }
 
 // recoverQuiet keeps a bug in one goroutine from crashing the app (and from printing a dump).
@@ -1741,7 +1743,7 @@ type Snapshot struct {
 	IncogTorrents int `json:"incognitoTorrents"`
 	// InTray is set by the server: the window is hidden, so the interface can slow down.
 	InTray  bool   `json:"inTray"`
-	Warning string `json:"warning"`
+	Warning string `json:"warning"` // one notice per line
 }
 
 // Snapshot returns the state for the interface, with the files of the torrents in withFiles only:
@@ -1762,7 +1764,7 @@ func (e *Engine) Snapshot(withFiles ...string) Snapshot {
 	}
 	notices := slices.DeleteFunc([]string{e.settingsNotice, e.recordsNotice, e.warning}, func(s string) bool { return s == "" })
 	s := Snapshot{State: e.state, Message: e.stateMsg, VPN: e.settings.VPNAdapter, Torrents: views,
-		Pending: slices.Clone(e.pending), Incog: e.settings.Incognito, Warning: strings.Join(notices, " ")}
+		Pending: slices.Clone(e.pending), Incog: e.settings.Incognito, Warning: strings.Join(notices, "\n")}
 	for _, it := range e.items {
 		if it.incognito {
 			s.IncogTorrents++

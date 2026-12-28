@@ -4,6 +4,62 @@
 const TOKEN = window.__LOCKSALOT || "";
 const $ = (id) => document.getElementById(id);
 
+// ---- language ----
+
+// "" is English, the language of the source. The page arrives with the saved one in <html lang>.
+let lang = document.documentElement.lang === "it" ? "it" : "";
+let savedLang = lang;
+
+const fill = (s, args) => s.replace(/\{(\d)\}/g, (_, i) => args[i]);
+const T = (text, ...args) => fill(lang === "it" && IT[text] || text, args);
+const N = (text) => text; // marks a text translated later, where it is shown
+
+// Messages of the engine carry values: each becomes a pattern, the most specific first.
+const APP_PATTERNS = Object.keys(IT_APP).filter((k) => /\{\w\}/.test(k)).map((key) => {
+  const holes = key.match(/\{\w\}/g);
+  const re = new RegExp("^" + key.split(/\{\w\}/).map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("(.+?)") + "$", "s");
+  return { re, holes, to: IT_APP[key] };
+}).sort((a, b) => a.holes.length - b.holes.length || b.re.source.length - a.re.source.length);
+
+function fromApp(msg) {
+  if (lang !== "it" || !msg) return msg;
+  if (Object.hasOwn(IT_APP, msg)) return IT_APP[msg];
+  for (const { re, holes, to } of APP_PATTERNS) {
+    const m = re.exec(msg);
+    if (!m) continue;
+    let n = 0;
+    return to.replace(/\{(\w)\}/g, (hole, kind) => {
+      if (kind === "e") return fromApp(m[holes.indexOf(hole) + 1]);
+      if (kind === "n") { while (holes[n] !== "{n}") n++; return m[++n].replace(".", ","); }
+      return m[holes.indexOf(hole) + 1];
+    });
+  }
+  return msg; // for example an error from Windows, already in the user's language
+}
+
+// The texts of index.html, collected before anything changes them.
+const PAGE = [];
+for (const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT); walk.nextNode();) {
+  const node = walk.currentNode, text = node.data.trim();
+  if (Object.hasOwn(IT, text)) PAGE.push({ text, set: (v) => { node.data = node.data.replace(node.data.trim(), () => v); } });
+}
+for (const e of document.body.querySelectorAll("[title], [placeholder], [aria-label]")) {
+  for (const a of ["title", "placeholder", "aria-label"]) {
+    const text = e.getAttribute(a);
+    if (text !== null && Object.hasOwn(IT, text)) PAGE.push({ text, set: (v) => e.setAttribute(a, v) });
+  }
+}
+
+let nf, nfRatio;
+function applyLanguage() {
+  const locale = lang || "en";
+  document.documentElement.lang = locale;
+  nf = new Intl.NumberFormat(locale, { maximumFractionDigits: 1 });
+  nfRatio = new Intl.NumberFormat(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  for (const p of PAGE) p.set(T(p.text));
+}
+applyLanguage();
+
 // Settings, clear-history and adding a torrent can wait for the torrent client to restart.
 const SLOW_MS = 60000;
 
@@ -19,14 +75,15 @@ async function api(path, body, timeoutMs = 10000) {
   try {
     r = await fetch("/api/" + path, opt);
   } catch (e) {
-    if (e && (e.name === "TimeoutError" || e.name === "AbortError")) throw new Error("The app is not responding. Try again.");
+    if (e && (e.name === "TimeoutError" || e.name === "AbortError")) throw new Error(T("The app is not responding. Try again."));
+    e.message = fromApp(e.message);
     throw e;
   }
   const j = await r.json().catch(() => {
-    if (r.ok) throw new Error("Invalid response from the app.");
+    if (r.ok) throw new Error(T("Invalid response from the app."));
     return {};
   });
-  if (!r.ok) throw new Error(j.error || r.statusText);
+  if (!r.ok) throw new Error(fromApp(j.error) || r.statusText);
   return j;
 }
 
@@ -51,8 +108,6 @@ function button(label, cls, onClick) {
 }
 
 const NBSP = " ";
-const nf = new Intl.NumberFormat("en", { maximumFractionDigits: 1 });
-const nfRatio = new Intl.NumberFormat("en", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 function fmtBytes(n) {
   if (!n) return "0" + NBSP + "B";
@@ -64,24 +119,24 @@ function fmtBytes(n) {
 const fmtSpeed = (n) => fmtBytes(Math.round(n)) + "/s";
 function fmtETA(s) {
   if (!s || s < 0) return "";
-  if (s < 60) return s + NBSP + "s";
-  if (s < 3600) return Math.floor(s / 60) + NBSP + "min";
+  if (s < 60) return s + NBSP + T("s");
+  if (s < 3600) return Math.floor(s / 60) + NBSP + T("min");
   if (s < 86400) {
     const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
-    return h + NBSP + "h" + (m ? " " + m + NBSP + "min" : "");
+    return h + NBSP + T("h") + (m ? " " + m + NBSP + T("min") : "");
   }
   const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600);
-  return d + NBSP + "d" + (h ? " " + h + NBSP + "h" : "");
+  return d + NBSP + T("d") + (h ? " " + h + NBSP + T("h") : "");
 }
 
 function displayName(t) {
-  return t.name || "Unnamed torrent (" + String(t.infoHash || "").slice(0, 8) + ")";
+  return t.name || T("Unnamed torrent ({0})", String(t.infoHash || "").slice(0, 8));
 }
 
 const STATE_LABEL = {
-  metadata: "Fetching metadata…", downloading: "Downloading", paused: "Paused",
-  seeding: "Seeding", completed: "Completed", error: "Error", stopped: "Stopped",
-  verifying: "Verifying data…", nofiles: "No files selected",
+  metadata: N("Fetching metadata…"), downloading: N("Downloading"), paused: N("Paused"),
+  seeding: N("Seeding"), completed: N("Completed"), error: N("Error"), stopped: N("Stopped"),
+  verifying: N("Verifying data…"), nofiles: N("No files selected"),
 };
 
 function announce(msg) {
@@ -164,8 +219,8 @@ async function addTorrentFiles(files) {
   const errors = [];
   for (const file of files) {
     try {
-      if (!file.name.toLowerCase().endsWith(".torrent")) throw new Error("only .torrent files can be added.");
-      if (file.size > 10 * 1024 * 1024) throw new Error("the .torrent file is too large.");
+      if (!file.name.toLowerCase().endsWith(".torrent")) throw new Error(T("only .torrent files can be added."));
+      if (file.size > 10 * 1024 * 1024) throw new Error(T("the .torrent file is too large."));
       await api("add-torrent", { data: toBase64(await file.arrayBuffer()) }, SLOW_MS);
     } catch (e) { errors.push(file.name + ": " + e.message); }
   }
@@ -252,7 +307,7 @@ function buildCard(t) {
 
   const speed = el("div", "speed");
   const speeds = {};
-  for (const [k, label] of [["down", "Down "], ["up", "Up "]]) {
+  for (const [k, label] of [["down", T("Down") + " "], ["up", T("Up") + " "]]) {
     const box = el("span"), val = el("span");
     box.append(icon(k), el("span", "sr", label), val);
     box.hidden = true;
@@ -319,18 +374,18 @@ function update(c, t) {
   sync(c, "name", name, (v) => {
     c.name.textContent = v;
     c.name.title = v;
-    c.bar.setAttribute("aria-label", "Progress of " + v);
-    c.files.setAttribute("aria-label", "Files in " + v);
-    c.remove.setAttribute("aria-label", "Remove: " + v);
-    c.remove.title = "Remove";
+    c.bar.setAttribute("aria-label", T("Progress of {0}", v));
+    c.files.setAttribute("aria-label", T("Files in {0}", v));
+    c.remove.setAttribute("aria-label", T("Remove: {0}", v));
+    c.remove.title = T("Remove");
   });
   sync(c, "state", t.state, (v) => {
-    c.state.textContent = STATE_LABEL[v] || v;
+    c.state.textContent = T(STATE_LABEL[v] || v);
     c.root.dataset.state = v;
   });
   if (c.prevState !== undefined && c.prevState !== t.state) {
-    if (t.state === "error") { announce("Error: " + name); bird.react(FLINCH, 700); }
-    else if ((t.state === "seeding" || t.state === "completed") && c.prevState === "downloading") { announce("Download complete: " + name); bird.react(CHEER, 1200); }
+    if (t.state === "error") { announce(T("Error: {0}", name)); bird.react(FLINCH, 700); }
+    else if ((t.state === "seeding" || t.state === "completed") && c.prevState === "downloading") { announce(T("Download complete: {0}", name)); bird.react(CHEER, 1200); }
   }
   c.prevState = t.state;
 
@@ -346,19 +401,20 @@ function update(c, t) {
   const live = t.state === "downloading" || t.state === "seeding" || t.state === "metadata";
   const count = t.fileCount || 0;
   const bits = [];
-  if (t.hasInfo) bits.push(t.done < t.size ? fmtBytes(t.done) + " of " + fmtBytes(t.size) : fmtBytes(t.size));
-  if (live) bits.push(t.peers + (t.peers === 1 ? " peer (" : " peers (") + t.seeds + (t.seeds === 1 ? " seed)" : " seeds)"));
-  if (t.eta) bits.push(fmtETA(t.eta) + " left");
-  if (t.hasInfo) bits.push("ratio " + nfRatio.format(t.ratio), count + (count === 1 ? " file" : " files"));
+  if (t.hasInfo) bits.push(t.done < t.size ? T("{0} of {1}", fmtBytes(t.done), fmtBytes(t.size)) : fmtBytes(t.size));
+  if (live) bits.push((t.peers === 1 ? T("{0} peer", t.peers) : T("{0} peers", t.peers)) + " (" + (t.seeds === 1 ? T("{0} seed", t.seeds) : T("{0} seeds", t.seeds)) + ")");
+  if (t.eta) bits.push(T("{0} left", fmtETA(t.eta)));
+  if (t.hasInfo) bits.push(T("ratio {0}", nfRatio.format(t.ratio)), count === 1 ? T("{0} file", count) : T("{0} files", count));
   sync(c, "meta", bits.join(" · "), (v) => { c.meta.textContent = v ? " · " + v : ""; c.open.lastChild.title = v; });
   for (const k of ["down", "up"]) {
     sync(c, k, live ? fmtSpeed(t[k]) : "", (v) => { c.speeds[k].val.textContent = v; c.speeds[k].box.hidden = !v; });
   }
 
-  sync(c, "err", t.error || "", (v) => { c.err.textContent = v; c.err.hidden = !v; });
-  const act = t.state === "paused" ? "Resume" : t.state === "error" ? "Retry" : "Pause";
+  sync(c, "err", fromApp(t.error) || "", (v) => { c.err.textContent = v; c.err.hidden = !v; });
+  const stopped = t.state === "paused" || t.state === "error";
+  const act = t.state === "paused" ? T("Resume") : t.state === "error" ? T("Retry") : T("Pause");
   sync(c, "pause", act + "|" + name, () => {
-    c.pause.replaceChildren(icon(act === "Pause" ? "pause" : "play"));
+    c.pause.replaceChildren(icon(stopped ? "play" : "pause"));
     c.pause.title = act;
     c.pause.setAttribute("aria-label", act + ": " + name);
   });
@@ -375,35 +431,35 @@ function buildFileRow(t, f) {
   r.row = el("div", "file");
   r.cb = el("input");
   r.cb.type = "checkbox";
-  r.cb.setAttribute("aria-label", "Download " + f.path);
+  r.cb.setAttribute("aria-label", T("Download {0}", f.path));
   r.cb.addEventListener("change", async () => {
     try { await api("select", { infoHash: t.infoHash, index: r.f.index, selected: r.cb.checked }); } catch (e) { alertInline(e.message); }
   });
   const name = el("div", "fname");
   name.translate = false;
-  if (f.dangerous) name.append(el("span", "danger-tag", "DANGEROUS"));
+  if (f.dangerous) name.append(el("span", "danger-tag", T("DANGEROUS")));
   name.append(document.createTextNode(f.path));
   name.title = f.dangerous
-    ? "Dangerous file (executable, or read by File Explorer as soon as you open the folder): open it only if you trust the source. " + f.path
+    ? T("Dangerous file (executable, or read by File Explorer as soon as you open the folder): open it only if you trust the source. {0}", f.path)
     : f.path;
   r.size = el("div", "fsize");
   const act = el("div", "fact");
   if (f.media === "inline" && !f.dangerous) {
-    const g = button("Play", "small", () => play(r.f, t.infoHash));
-    g.setAttribute("aria-label", "Play: " + f.path);
+    const g = button(T("Play"), "small", () => play(r.f, t.infoHash));
+    g.setAttribute("aria-label", T("Play: {0}", f.path));
     act.append(g);
   }
   if (f.media && !f.dangerous) {
     const v = button("VLC", "small", async () => {
       try { await api("vlc", { infoHash: t.infoHash, index: r.f.index }, SLOW_MS); } catch (e) { alertInline(e.message); }
     });
-    v.setAttribute("aria-label", "Open with VLC: " + f.path);
+    v.setAttribute("aria-label", T("Open with VLC: {0}", f.path));
     act.append(v);
   }
-  r.show = button("Show", "small", async () => {
+  r.show = button(T("Show"), "small", async () => {
     try { await api("show", { infoHash: t.infoHash, index: r.f.index }); } catch (e) { alertInline(e.message); }
   });
-  r.show.setAttribute("aria-label", "Show in folder: " + f.path);
+  r.show.setAttribute("aria-label", T("Show in folder: {0}", f.path));
   r.show.hidden = true;
   act.append(r.show);
   r.row.append(r.cb, name, r.size, act);
@@ -437,7 +493,7 @@ function play(f, infoHash) {
   const c = cards.get(infoHash);
   // The missing part would never come, and the player would wait forever.
   if (f.done < f.size && c && c.last.state !== "downloading") {
-    alertInline(c.last.state === "paused" ? "This torrent is paused: resume it to play a file that is not complete." : "This file is not complete yet, and the torrent is not downloading.");
+    alertInline(c.last.state === "paused" ? T("This torrent is paused: resume it to play a file that is not complete.") : T("This file is not complete yet, and the torrent is not downloading."));
     return;
   }
   const v = $("video");
@@ -450,7 +506,7 @@ function play(f, infoHash) {
 $("video").addEventListener("error", () => {
   if (!$("video").getAttribute("src")) return;
   const p = $("player-error");
-  p.textContent = "This file cannot be played in the built-in player. Try opening it with VLC.";
+  p.textContent = T("This file cannot be played in the built-in player. Try opening it with VLC.");
   p.hidden = false;
 });
 $("player").addEventListener("close", () => {
@@ -482,7 +538,7 @@ $("banner-close").addEventListener("click", () => {
 function syncRemoveDialog() {
   const del = $("remove-files").checked;
   const yes = $("remove-yes");
-  yes.textContent = del ? "Remove and delete files" : "Remove";
+  yes.textContent = del ? T("Remove and delete files") : T("Remove");
   yes.classList.toggle("solid", del);
   $("remove-warn").hidden = !del;
   removeBird.pose(del ? { lift: 3, eye: 1.15 } : { lift: 2, eye: 1 });
@@ -500,13 +556,13 @@ $("remove-yes").addEventListener("click", async () => {
 
 // The headline is the character's; the line under it always says the state in plain words.
 const NET = {
-  protected: { title: "Visor up, wire holding", pose: { lift: 1.3, helm: 1, visor: 0, nod: 0, eye: 1, tail: 0 } },
-  exposed: { title: "Helm off, in plain sight", tag: "Direct connection", pose: { lift: 3, helm: 0, visor: 0, nod: -5, eye: 1.14, tail: -4 } },
-  blocked: { title: "Visor down, nothing leaves", tag: "Wire cut", pose: { lift: 0, helm: 1, visor: 1, nod: 5, eye: 1, tail: 5 } },
-  setup: { title: "Which way out?", tag: "Not connected", pose: { lift: 2.6, helm: 1, visor: 1, nod: 0, eye: 1, tail: 0 } },
-  error: { title: "Grounded", tag: "Not started", pose: { lift: .5, helm: 1, visor: 0, nod: 12, eye: 1, tail: 5 } },
-  idle: { title: "Waking up…", tag: "", pose: { lift: .8, helm: 1, visor: 0, nod: 3, eye: 1, tail: 0 } },
-  lost: { title: "No answer", tag: "", pose: { lift: 2.6, helm: 1, visor: 0, nod: -4, eye: 1.1, tail: 0 } },
+  protected: { title: N("Visor up, wire holding"), tag: "", pose: { lift: 1.3, helm: 1, visor: 0, nod: 0, eye: 1, tail: 0 } },
+  exposed: { title: N("Helm off, in plain sight"), tag: N("Direct connection"), pose: { lift: 3, helm: 0, visor: 0, nod: -5, eye: 1.14, tail: -4 } },
+  blocked: { title: N("Visor down, nothing leaves"), tag: N("Wire cut"), pose: { lift: 0, helm: 1, visor: 1, nod: 5, eye: 1, tail: 5 } },
+  setup: { title: N("Which way out?"), tag: N("Not connected"), pose: { lift: 2.6, helm: 1, visor: 1, nod: 0, eye: 1, tail: 0 } },
+  error: { title: N("Grounded"), tag: N("Not started"), pose: { lift: .5, helm: 1, visor: 0, nod: 12, eye: 1, tail: 5 } },
+  idle: { title: N("Waking up…"), tag: "", pose: { lift: .8, helm: 1, visor: 0, nod: 3, eye: 1, tail: 0 } },
+  lost: { title: N("No answer"), tag: "", pose: { lift: 2.6, helm: 1, visor: 0, nod: -4, eye: 1.1, tail: 0 } },
 };
 
 let netText = "";
@@ -518,12 +574,13 @@ function setNet(net, parts, tag) {
     bird.pose(NET[net].pose);
     drawWire();
   }
-  if ($("net-title").textContent !== NET[net].title) $("net-title").textContent = NET[net].title;
+  const title = T(NET[net].title);
+  if ($("net-title").textContent !== title) $("net-title").textContent = title;
   const text = parts.join("");
   if (text === netText) return;
   netText = text;
   $("net").replaceChildren(...parts.map((p, i) => i % 2 ? el("b", "", p) : document.createTextNode(p)));
-  const label = tag || NET[net].tag || "";
+  const label = tag || T(NET[net].tag);
   $("tag").textContent = label;
   $("tag").hidden = !label;
   // The address on screen was asked through a connection that is no longer the same.
@@ -533,21 +590,22 @@ function setNet(net, parts, tag) {
 let setup = false; // first start: the connection is still to be chosen
 let lastBanner = "";
 let pendingKey = "";
+let pendingLang = lang;
 function renderStatus(s) {
-  if (s.state === "running" && s.vpnIp) setNet("protected", ["VPN active · ", s.vpn + " · " + s.vpnIp, ". If it drops, everything stops by itself."], s.vpn);
-  else if (s.state === "running") setNet("exposed", ["", "No VPN: your IP is visible to peers", ". To hide it, choose a VPN adapter in Settings."]);
-  else if (s.state === "vpn-missing") setNet("blocked", ["", "VPN missing: downloads stopped", ". They resume by themselves when it is back."]);
+  if (s.state === "running" && s.vpnIp) setNet("protected", [T("VPN active · "), s.vpn + " · " + s.vpnIp, T(". If it drops, everything stops by itself.")], s.vpn);
+  else if (s.state === "running") setNet("exposed", ["", T("No VPN: your IP is visible to peers"), T(". To hide it, choose a VPN adapter in Settings.")]);
+  else if (s.state === "vpn-missing") setNet("blocked", ["", T("VPN missing: downloads stopped"), T(". They resume by themselves when it is back.")]);
   else if (s.state === "setup") {
-    setNet("setup", ["", "Nothing has left this PC yet", ". Choose a VPN adapter, or none for a direct connection, in Settings and press Save."]);
+    setNet("setup", ["", T("Nothing has left this PC yet"), T(". Choose a VPN adapter, or none for a direct connection, in Settings and press Save.")]);
     if (!setup) { setup = true; openSettings(); }
-  } else if (s.state === "error") setNet("error", ["", "Error: downloads stopped", ". The reason is in the notice below."]);
-  else setNet("idle", ["Starting…"]);
+  } else if (s.state === "error") setNet("error", ["", T("Error: downloads stopped"), T(". The reason is in the notice below.")]);
+  else setNet("idle", [T("Starting…")]);
   if (s.state !== "setup") setup = false;
   $("t-incog").hidden = !s.incognito;
 
   const b = $("banner");
   // Both: a stop reason must not hide a warning such as an unreadable torrent list.
-  const msg = [s.message, s.warning].filter(Boolean).join(" ");
+  const msg = [s.message, ...String(s.warning || "").split("\n")].filter(Boolean).map(fromApp).join(" ");
   if (msg !== lastBanner && !alertInline.t) {
     const bad = s.message && (s.state === "error" || s.state === "vpn-missing");
     $("banner-text").textContent = msg;
@@ -558,10 +616,12 @@ function renderStatus(s) {
   lastBanner = msg;
 
   const key = s.pending.map((p) => p.id).join("|");
-  if (key === pendingKey) return;
+  if (key === pendingKey && lang === pendingLang) return;
+  const changed = key !== pendingKey;
   pendingKey = key;
-  if (s.pending.length) {
-    announce("A magnet link wants to add a torrent: confirm or ignore it.");
+  pendingLang = lang;
+  if (changed && s.pending.length) {
+    announce(T("A magnet link wants to add a torrent: confirm or ignore it."));
     bird.react(CHEER, 900);
   }
   const answered = $("pending").contains(document.activeElement);
@@ -570,8 +630,8 @@ function renderStatus(s) {
     const what = el("div", "what");
     const hash = el("bdi", "mono", p.hash);
     hash.translate = false;
-    what.append(el("strong", "", "A magnet link wants to add a torrent"), el("br"),
-      el("bdi", "", p.name || "(unnamed)"), document.createTextNode(" "), hash);
+    what.append(el("strong", "", T("A magnet link wants to add a torrent")), el("br"),
+      el("bdi", "", p.name || T("(unnamed)")), document.createTextNode(" "), hash);
     const answer = async (accept) => {
       if (box.dataset.sent) return; // a second click would only find it already gone
       box.dataset.sent = "1";
@@ -581,8 +641,8 @@ function renderStatus(s) {
       }
       refresh();
     };
-    const add = button("Add", "primary small", () => answer(true));
-    const ignore = button("Ignore", "small", () => answer(false));
+    const add = button(T("Add"), "primary small", () => answer(true));
+    const ignore = button(T("Ignore"), "small", () => answer(false));
     box.append(what, add, ignore);
     return box;
   }));
@@ -593,11 +653,11 @@ function setEmpty(mode) {
   const title = $("empty-title"), text = $("empty-text"), retry = $("empty-retry");
   $("empty").hidden = mode === "hidden";
   retry.hidden = mode !== "error";
-  if (mode === "loading") { title.textContent = "Loading…"; text.textContent = ""; }
-  else if (mode === "error") { title.textContent = "Cannot reach the app"; text.textContent = "No response was received."; }
+  if (mode === "loading") { title.textContent = T("Loading…"); text.textContent = ""; }
+  else if (mode === "error") { title.textContent = T("Cannot reach the app"); text.textContent = T("No response was received."); }
   else if (mode === "empty") {
-    title.textContent = "Nothing on the wire yet";
-    text.textContent = "Paste a magnet link above, open a .torrent file or drop one anywhere in this window.";
+    title.textContent = T("Nothing on the wire yet");
+    text.textContent = T("Paste a magnet link above, open a .torrent file or drop one anywhere in this window.");
   }
 }
 $("empty-retry").addEventListener("click", () => { setEmpty("loading"); refresh(); });
@@ -624,7 +684,7 @@ function renderList(list) {
   }
   setEmpty(list.length > 0 ? "hidden" : "empty");
   const sum = (k) => fmtSpeed(list.reduce((n, t) => n + (t[k] || 0), 0));
-  for (const [id, text] of [["t-down", sum("down")], ["t-up", sum("up")], ["t-count", list.length === 1 ? "1 torrent" : list.length + " torrents"]]) {
+  for (const [id, text] of [["t-down", sum("down")], ["t-up", sum("up")], ["t-count", list.length === 1 ? T("{0} torrent", 1) : T("{0} torrents", list.length)]]) {
     if ($(id).textContent !== text) $(id).textContent = text;
   }
 }
@@ -634,6 +694,7 @@ let again = false; // something changed while an answer was on its way
 let failures = 0;
 let inTray = false;
 let incogTorrents = 0;
+let lastState = null;
 async function refresh() {
   if (busy) { again = true; return; }
   busy = true;
@@ -645,12 +706,13 @@ async function refresh() {
     // Hidden to the tray, a video would go on playing with nothing on the screen to stop it.
     if (s.inTray && !inTray) $("video").pause();
     inTray = s.inTray;
+    lastState = s;
     renderStatus(s);
     renderList(s.torrents);
   } catch (e) {
     // One slow answer (the client restarting) is not an unreachable app.
     if (++failures < 3) return;
-    setNet("lost", ["", "App not reachable", ". Close it from the tray icon and open it again."]);
+    setNet("lost", ["", T("App not reachable"), T(". Close it from the tray icon and open it again.")]);
     if (!loaded) setEmpty("error");
   } finally {
     busy = false;
@@ -661,6 +723,45 @@ async function refresh() {
 // ---- settings ----
 
 let settings = null;
+let adapters = [];
+
+// The texts of the dialog that depend on the answers of the app.
+function labelSettings(vpn) {
+  const s = settings;
+  const opts = [new Option(T("None"), "")];
+  for (const a of adapters) {
+    opts.push(new Option([a.name, a.address, a.likeVpn && "VPN?", !a.up && T("not connected")].filter(Boolean).join(" · "), a.name));
+  }
+  if (s.vpnAdapter && !adapters.some((a) => a.name === s.vpnAdapter)) opts.push(new Option(s.vpnAdapter + " · " + T("not found"), s.vpnAdapter));
+  $("s-vpn").replaceChildren(...opts);
+  $("s-vpn").value = vpn;
+  $("s-magnet").textContent = s.magnetHandler ? T("Stop opening magnet links with this app") : T("Open magnet links with this app");
+  $("s-magnet-state").textContent = s.magnetHandler ? T("On: each link asks for confirmation before it is added.") : "";
+  $("s-vlc").textContent = s.vlc ? T("VLC found: MKV and AVI videos open in VLC.") : T("VLC not found: for MKV, AVI and similar files, install it from videolan.org.");
+}
+
+// Shown at once, saved with the other settings: on the first start saving also means connecting.
+function setLanguage(code) {
+  if (code === lang) return;
+  lang = code;
+  applyLanguage();
+  $("s-lang").value = lang;
+  showSettingsError("");
+  $("s-incog-confirm").hidden = true;
+  if (settings) labelSettings($("s-vpn").value);
+  // Everything drawn from the state is drawn again.
+  const scroll = document.querySelector(".body").scrollTop;
+  for (const c of cards.values()) c.root.remove();
+  cards.clear();
+  netText = lastBanner = "";
+  if (ipShown) hideIP(); else $("myip").textContent = T("hidden");
+  const dismissed = $("banner").hidden;
+  if (lastState) { renderStatus(lastState); renderList(lastState.torrents); }
+  if (dismissed) $("banner").hidden = true;
+  document.querySelector(".body").scrollTop = scroll;
+}
+$("s-lang").addEventListener("change", () => setLanguage($("s-lang").value));
+$("settings").addEventListener("close", () => setLanguage(savedLang));
 
 let opening = false;
 async function openSettings() {
@@ -670,8 +771,10 @@ async function openSettings() {
   $("s-clear-confirm").hidden = true;
   $("s-incog-confirm").hidden = true;
   try {
-    const [s, adapters] = await Promise.all([api("settings"), api("adapters")]);
+    const [s, list] = await Promise.all([api("settings"), api("adapters")]);
     settings = s;
+    adapters = list.sort((a, b) => Number(b.likeVpn) - Number(a.likeVpn));
+    $("s-lang").value = lang;
     $("s-dir").value = s.downloadDir;
     $("s-down").value = s.downKBps;
     $("s-up").value = s.upKBps;
@@ -683,28 +786,14 @@ async function openSettings() {
     $("s-reqvpn").checked = s.requireVpn;
     $("s-port").value = s.listenPort;
     $("s-block").value = s.blocklistFile;
-    const sel = $("s-vpn");
-    const opts = [new Option("None", "")];
-    const names = new Set();
-    adapters.sort((a, b) => Number(b.likeVpn) - Number(a.likeVpn));
-    for (const a of adapters) {
-      names.add(a.name);
-      const label = a.name + " · " + a.address + (a.likeVpn ? " · VPN?" : "") + (a.up ? "" : " · not connected");
-      opts.push(new Option(label, a.name));
-    }
-    if (s.vpnAdapter && !names.has(s.vpnAdapter)) opts.push(new Option(s.vpnAdapter + " · not found", s.vpnAdapter));
-    sel.replaceChildren(...opts);
-    sel.value = s.vpnAdapter;
+    labelSettings(s.vpnAdapter);
     // A private mesh network looks like a VPN but does not lead to the Internet.
     const likely = setup && adapters.find((a) => a.likeVpn && a.up && a.default);
     if (likely) {
       // A proposal: nothing changes until the user saves.
-      sel.value = likely.name;
+      $("s-vpn").value = likely.name;
       $("s-reqvpn").checked = true;
     }
-    $("s-magnet").textContent = s.magnetHandler ? "Stop opening magnet links with this app" : "Open magnet links with this app";
-    $("s-magnet-state").textContent = s.magnetHandler ? "On: each link asks for confirmation before it is added." : "";
-    $("s-vlc").textContent = s.vlc ? "VLC found: MKV and AVI videos open in VLC." : "VLC not found: for MKV, AVI and similar files, install it from videolan.org.";
     $("settings").showModal();
   } catch (e) { alertInline(e.message); } finally { opening = false; }
 }
@@ -729,13 +818,13 @@ function validateSettings() {
   for (const id of NUM_FIELDS) {
     const i = $(id);
     const n = i.valueAsNumber;
-    // Own texts: the browser's follow the Windows language, and the interface is in English.
+    // Own texts: the browser's follow the Windows language, not the one chosen here.
     i.setCustomValidity("");
     if (id === "s-port" ? !Number.isInteger(n) || n < 0 || n > 65535 || (n > 0 && n < 1024) : !i.checkValidity()) {
-      i.setCustomValidity(id === "s-port" ? "Use 0 or a port from 1024 to 65535." : "Use a whole number from 0 to 1000000.");
+      i.setCustomValidity(id === "s-port" ? T("Use 0 or a port from 1024 to 65535.") : T("Use a whole number from 0 to 1000000."));
     }
     if (i.checkValidity()) continue;
-    const label = i.labels && i.labels[0] ? i.labels[0].textContent : "Value";
+    const label = i.labels && i.labels[0] ? i.labels[0].textContent : i.name;
     showSettingsError(label + ": " + i.validationMessage);
     i.setAttribute("aria-invalid", "true");
     i.focus();
@@ -759,13 +848,18 @@ function readSettingsForm() {
     downKBps: $("s-down").valueAsNumber,
     upKBps: $("s-up").valueAsNumber,
     listenPort: $("s-port").valueAsNumber,
+    language: lang,
   };
 }
 
 async function saveSettings() {
   const save = $("s-save");
   save.disabled = true;
-  try { await api("settings", readSettingsForm(), SLOW_MS); $("settings").close(); refresh(); } catch (e) { showSettingsError(e.message); } finally { save.disabled = false; }
+  try { const s = readSettingsForm(); await api("settings", s, SLOW_MS); savedLang = s.language; $("settings").close(); setLanguage(savedLang); refresh(); } catch (e) {
+    showSettingsError(e.message);
+    // Some errors come after the settings were saved: closing must go back to the language in use.
+    try { savedLang = (await api("settings")).language || ""; } catch { /* the error above says enough */ }
+  } finally { save.disabled = false; }
 }
 
 $("settings-form").addEventListener("submit", (ev) => {
@@ -776,8 +870,8 @@ $("settings-form").addEventListener("submit", (ev) => {
   // Leaving incognito drops the torrents added in it: ask first.
   if (settings && settings.incognito && !$("s-incog").checked && incogTorrents > 0) {
     $("s-incog-text").textContent = incogTorrents === 1
-      ? "1 torrent added in incognito mode will be removed from the list. Its downloaded files stay on the disk."
-      : incogTorrents + " torrents added in incognito mode will be removed from the list. Their downloaded files stay on the disk.";
+      ? T("1 torrent added in incognito mode will be removed from the list. Its downloaded files stay on the disk.")
+      : T("{0} torrents added in incognito mode will be removed from the list. Their downloaded files stay on the disk.", incogTorrents);
     $("s-incog-confirm").hidden = false;
     $("s-incog-no").focus();
     return;
@@ -792,8 +886,8 @@ $("s-magnet").addEventListener("click", async () => {
   try {
     await api("magnet-handler", { enabled: !(settings && settings.magnetHandler) });
     settings = await api("settings");
-    $("s-magnet").textContent = settings.magnetHandler ? "Stop opening magnet links with this app" : "Open magnet links with this app";
-    $("s-magnet-state").textContent = settings.magnetHandler ? "On: each link asks for confirmation before it is added." : "Off.";
+    labelSettings($("s-vpn").value);
+    if (!settings.magnetHandler) $("s-magnet-state").textContent = T("Off.");
   } catch (e) { showSettingsError(e.message); }
 });
 $("s-clear").addEventListener("click", () => { $("s-clear-confirm").hidden = false; $("s-clear-no").focus(); });
@@ -840,7 +934,7 @@ function hideIP() {
   ipAsk++; // an answer still on its way is for the old state
   ipShown = false;
   $("myip").className = "mono";
-  $("myip").textContent = "hidden";
+  $("myip").textContent = T("hidden");
   setEye();
 }
 
@@ -851,11 +945,11 @@ $("eye").addEventListener("click", async () => {
   ipShown = true;
   setEye();
   box.className = "mono";
-  box.textContent = "Checking…";
+  box.textContent = T("Checking…");
   try {
     const r = await api("public-ip", {}, 20000);
     if (ask !== ipAsk) return;
-    box.textContent = r.ip + ($("app").dataset.net === "protected" ? " (VPN)" : " (yours, no VPN)");
+    box.textContent = $("app").dataset.net === "protected" ? T("{0} (VPN)", r.ip) : T("{0} (yours, no VPN)", r.ip);
   } catch (e) {
     if (ask !== ipAsk) return;
     box.textContent = e.message;

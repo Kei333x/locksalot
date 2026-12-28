@@ -255,7 +255,7 @@ func (t *tray) hide() {
 	procShowWindow.Call(t.main, swHide)
 	if !t.hinted {
 		t.hinted = true
-		t.notify(appName, appName+" is still running in the system tray. To quit, choose Exit from the icon's menu.")
+		t.notify(appName, tr("Locksalot is still running in the system tray. To quit, choose Exit from the icon's menu."))
 	}
 }
 
@@ -304,8 +304,8 @@ func (t *tray) menu(x, y int16) {
 	}
 	defer procDestroyMenu.Call(m)
 	const mfString, mfSeparator = 0x0, 0x800
-	open, _ := windows.UTF16PtrFromString("Open " + appName)
-	exit, _ := windows.UTF16PtrFromString("Exit")
+	open, _ := windows.UTF16PtrFromString(tr("Open Locksalot"))
+	exit, _ := windows.UTF16PtrFromString(tr("Exit"))
 	procAppendMenuW.Call(m, mfString, idOpen, uintptr(unsafe.Pointer(open)))
 	procAppendMenuW.Call(m, mfSeparator, 0, 0)
 	procAppendMenuW.Call(m, mfString, idExit, uintptr(unsafe.Pointer(exit)))

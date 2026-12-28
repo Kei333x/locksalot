@@ -89,6 +89,7 @@ func (s *shutdown) endSession() {
 
 func main() {
 	hardenProcess()
+	setLanguage(savedLanguage(&store{dir: runningDataDir()}))
 	// The torrent library pulls in envpprof: with GOPPROF set it serves pprof and expvar on
 	// localhost without any check, and the heap holds the API token and the stream key.
 	if os.Getenv("GOPPROF") != "" {
@@ -315,6 +316,6 @@ func fatal(msg string) {
 
 func messageBox(msg string) {
 	t, _ := windows.UTF16PtrFromString(appName)
-	m, _ := windows.UTF16PtrFromString(msg)
+	m, _ := windows.UTF16PtrFromString(tr(msg))
 	windows.MessageBox(0, m, t, windows.MB_ICONERROR|windows.MB_OK)
 }

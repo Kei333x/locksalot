@@ -81,6 +81,7 @@ Until you save the settings once, Locksalot sends nothing: it opens **Settings**
 - Speed limits, download folder, port, incognito mode, clearing the history.
 - Optional handling of `magnet:` links from the browser, always with a confirmation before adding.
 - **Tray icon**: closing the window keeps the downloads running. To quit, use "Exit" in the icon's menu.
+- **English or Italian**: pick the language at the top of the settings. It changes at once and is kept when you save.
 - Light and dark theme, following Windows. Animations stop when Windows asks for reduced motion.
 
 ## Where data is stored
@@ -185,9 +186,10 @@ code comments) are the references used in the project's security analysis.
 | Dependencies: anacrolix/torrent v1.66.2 (with otel updated), x/net v0.64.0, Go 1.27.5 | ✅ Done. `govulncheck` finds no vulnerabilities (GO-2026-7037, 7038, 7039, 7049, 7051 and 7052 fixed by go1.27.5 and x/net v0.64.0) | `go.mod` |
 | A-05 Tray icon: the X hides to the tray, "Open Locksalot" / "Exit" menu, icon restored if Explorer restarts | ✅ Done | `tray.go` |
 
-**Tests and CI.** 115 tests written with the standard `testing` package alone, no test framework (coverage about 59%),
+**Tests and CI.** 121 tests written with the standard `testing` package alone, no test framework (coverage about 59%),
 including the seed cases of the fuzz targets (`FuzzSanitizeComponent`, `FuzzSafeRelPath`,
-`FuzzParseMagnet`, `FuzzValidHash`). The interface has no automated tests and must be tested by
+`FuzzParseMagnet`, `FuzzValidHash`). The tests also check that every text of the interface and
+every message has an Italian translation. The interface has no other automated tests and must be tested by
 hand. The GitHub Actions CI (`.github/workflows/ci.yml`, on `windows-latest`, actions pinned to
 the commit SHA, read-only permissions) runs: `go mod tidy` with no differences, `go vet`, the
 tests with `-shuffle=on` and coverage, a build with the same flags as `build.ps1`; the tests with
@@ -229,8 +231,10 @@ app/
   settings.go   settings and persistence
   winapi.go     Windows functions (folders, VLC, registry, MotW, SID)
   tray.go       tray icon, hide to tray, Open/Exit menu
+  lang.go       interface language, Italian texts drawn by Windows (tray, message boxes)
   rsrc_windows_amd64.syso   icon, version information and manifest embedded in the exe
-  ui/           interface (HTML/CSS/JS, no inline scripts), the bird (bird.js)
+  ui/           interface (HTML/CSS/JS, no inline scripts), the bird (bird.js),
+                the Italian texts (it.js)
 assets/         .ico icon, logo (SVG and PNGs) and the screenshots
 tools/          generators for the logo (mkicon) and the third-party notices (notices), and the
                 resource configuration (winres): see tools/README.md

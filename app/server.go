@@ -101,9 +101,14 @@ func (s *Server) httpServer() *http.Server {
 	mux := http.NewServeMux()
 	ui, _ := fs.Sub(uiFS, "ui")
 	static := http.FileServerFS(ui)
-	mux.Handle("GET /{$}", static)
+	page, _ := fs.ReadFile(ui, "index.html")
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write(localizedPage(page))
+	})
 	mux.Handle("GET /app.js", static)
 	mux.Handle("GET /bird.js", static)
+	mux.Handle("GET /it.js", static)
 	mux.Handle("GET /style.css", static)
 	mux.HandleFunc("GET /stream/{ih}/{idx}/{name}", s.handleStream)
 	mux.HandleFunc("GET /api/state", s.api(s.handleState))
@@ -420,7 +425,7 @@ func (s *Server) handleVLC(r *http.Request) (any, error) {
 }
 
 func (s *Server) handlePickFolder(r *http.Request) (any, error) {
-	p, err := pickFolder(s.hwnd.Load(), "Choose the download folder")
+	p, err := pickFolder(s.hwnd.Load(), tr("Choose the download folder"))
 	return map[string]string{"path": p}, err
 }
 

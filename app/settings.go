@@ -28,7 +28,8 @@ type Settings struct {
 	Incognito     bool   `json:"incognito"`     // P-12
 	DownKBps      int    `json:"downKBps"`      // A-07, 0 = unlimited
 	UpKBps        int    `json:"upKBps"`
-	ListenPort    int    `json:"listenPort"` // 0 = random each start (V-11)
+	ListenPort    int    `json:"listenPort"`         // 0 = random each start (V-11)
+	Language      string `json:"language,omitempty"` // "" = English | "it"
 }
 
 // appName names the window, the data folder and the default download folder. legacyName is what
@@ -64,6 +65,9 @@ func (s *Settings) normalize() {
 	d := defaultSettings()
 	if s.DownloadDir == "" {
 		s.DownloadDir = d.DownloadDir
+	}
+	if s.Language != langItalian {
+		s.Language = ""
 	}
 	if s.Encryption != "required" {
 		s.Encryption = "preferred"
